@@ -1,60 +1,78 @@
-import './style.css'
-import heroImg from './assets/hero.png'
-import typescriptLogo from './assets/typescript.svg'
-import viteLogo from './assets/vite.svg'
-import { setupCounter } from './counter.ts'
+import { LocalMarketAdapter } from './core/LocalMarketAdapter';
+import { ChartRenderer } from './ui/ChartRenderer';
 
-document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
-<section id="center">
-  <div class="hero">
-    <img src="${heroImg}" class="base" width="170" height="179">
-    <img src="${typescriptLogo}" class="framework" alt="TypeScript logo"/>
-    <img src="${viteLogo}" class="vite" alt="Vite logo" />
-  </div>
-  <div>
-    <h1>Get started</h1>
-    <p>Edit <code>src/main.ts</code> and save to test <code>HMR</code></p>
-  </div>
-  <button id="counter" type="button" class="counter"></button>
-</section>
+const market = new LocalMarketAdapter(100, 1_000_000, 2000);
+const canvas = document.getElementById('chart') as HTMLCanvasElement;
+const renderer = new ChartRenderer(canvas);
 
-<div class="ticks"></div>
+// 先放幾筆初始流動性掛單，方便手動測試成交
+market.placeBotOrder('SELL', 'LIMIT', 100.5, 5);
+market.placeBotOrder('SELL', 'LIMIT', 101.0, 8);
+market.placeBotOrder('BUY', 'LIMIT', 99.5, 5);
+market.placeBotOrder('BUY', 'LIMIT', 99.0, 8);
 
-<section id="next-steps">
-  <div id="docs">
-    <svg class="icon" role="presentation" aria-hidden="true"><use href="/icons.svg#documentation-icon"></use></svg>
-    <h2>Documentation</h2>
-    <p>Your questions, answered</p>
-    <ul>
-      <li>
-        <a href="https://vite.dev/" target="_blank">
-          <img class="logo" src="${viteLogo}" alt="" />
-          Explore Vite
-        </a>
-      </li>
-      <li>
-        <a href="https://www.typescriptlang.org" target="_blank">
-          <img class="button-icon" src="${typescriptLogo}" alt="">
-          Learn more
-        </a>
-      </li>
-    </ul>
-  </div>
-  <div id="social">
-    <svg class="icon" role="presentation" aria-hidden="true"><use href="/icons.svg#social-icon"></use></svg>
-    <h2>Connect with us</h2>
-    <p>Join the Vite community</p>
-    <ul>
-      <li><a href="https://github.com/vitejs/vite" target="_blank"><svg class="button-icon" role="presentation" aria-hidden="true"><use href="/icons.svg#github-icon"></use></svg>GitHub</a></li>
-      <li><a href="https://chat.vite.dev/" target="_blank"><svg class="button-icon" role="presentation" aria-hidden="true"><use href="/icons.svg#discord-icon"></use></svg>Discord</a></li>
-      <li><a href="https://x.com/vite_js" target="_blank"><svg class="button-icon" role="presentation" aria-hidden="true"><use href="/icons.svg#x-icon"></use></svg>X.com</a></li>
-      <li><a href="https://bsky.app/profile/vite.dev" target="_blank"><svg class="button-icon" role="presentation" aria-hidden="true"><use href="/icons.svg#bluesky-icon"></use></svg>Bluesky</a></li>
-    </ul>
-  </div>
-</section>
+const priceInput = document.getElementById('order-price') as HTMLInputElement;
+const qtyInput = document.getElementById('order-qty') as HTMLInputElement;
+const msgEl = document.getElementById('msg')!;
 
-<div class="ticks"></div>
-<section id="spacer"></section>
-`
+function sendOrder(side: 'BUY' | 'SELL', type: 'LIMIT' | 'MARKET') {
+  try {
+    const price = Number(priceInput.value);
+    const qty = Number(qtyInput.value);
+    market.placeOrder(side, type, price, qty);
+    msgEl.textContent = '';
+  } catch (err) {
+    msgEl.textContent = (err as Error).message;
+  }
+}
 
-setupCounter(document.querySelector<HTMLButtonElement>('#counter')!)
+document.getElementById('btn-buy')!.onclick = () => sendOrder('BUY', 'LIMIT');
+document.getElementById('btn-sell')!.onclick = () => sendOrder('SELL', 'LIMIT');
+document.getElementById('btn-mkt-buy')!.onclick = () => sendOrder('BUY', 'MARKET');
+document.getElementById('btn-mkt-sell')!.onclick = () => sendOrder('SELL', 'MARKET');
+
+function renderLoop() {
+  const ob = market.getOrderBook();
+  const acc = market.getAccountState();
+
+  document.getElementById('account-bar')!.textContent =
+    `現金: ${acc.cash.toLocaleString()} | 持倉: ${acc.position} 張 | 均價: ${acc.avgCost} | 未實現: ${acc.unrealizedPnL} | 已實現: ${acc.realizedPnL}`;
+
+  document.getElementById('last-price')!.textContent =
+    `${ob.lastPrice.toFixed(2)} (漲停 ${ob.limitUp} / 跌停 ${ob.limitDown})`;
+
+  // 賣五由高到低顯示，貼近中間最新價的是賣一
+  const asksHtml = [...ob.asks]
+    .reverse()
+    .map((l) => `<div class="row ask"><span>賣 ${l.price.toFixed(2)}</span><span>${l.quantity} 張</span></div>`)
+    .join('');
+  document.getElementById('asks')!.innerHTML = asksHtml || '<div class="row">無賣單</div>';
+
+  const bidsHtml = ob.bids
+    .map((l) => `<div class="row bid"><span>買 ${l.price.toFixed(2)}</span><span>${l.quantity} 張</span></div>`)
+    .join('');
+  document.getElementById('bids')!.innerHTML = bidsHtml || '<div class="row">無買單</div>';
+
+  // 未成交委託清單
+  const openOrders = market.getOpenOrders();
+  const openEl = document.getElementById('open-orders')!;
+  openEl.innerHTML = openOrders.length
+    ? openOrders
+        .map(
+          (o) =>
+            `<button data-id="${o.id}" style="margin:2px;">[${o.side}] ${o.price} x ${o.remainingQty}張 (刪)</button>`
+        )
+        .join('')
+    : '無';
+
+  openEl.querySelectorAll('button').forEach((btn) => {
+    (btn as HTMLButtonElement).onclick = () => {
+      market.cancelOrder(btn.getAttribute('data-id')!);
+    };
+  });
+
+  renderer.render(market.getCandles(), ob.lastPrice);
+  requestAnimationFrame(renderLoop);
+}
+
+requestAnimationFrame(renderLoop);

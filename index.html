@@ -1,13 +1,56 @@
-<!doctype html>
-<html lang="en">
+<!DOCTYPE html>
+<html lang="zh-TW">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>stock-game-g1</title>
+    <title>炒股遊戲 G1</title>
+    <style>
+      body { margin: 0; background: #0d0f12; color: #e0e0e0; font-family: monospace; display: flex; height: 100vh; }
+      #left { flex: 1; display: flex; flex-direction: column; padding: 12px; gap: 10px; }
+      #right { width: 320px; border-left: 1px solid #2a2e35; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+      canvas { border: 1px solid #2a2e35; width: 100%; height: 420px; }
+      .panel { border: 1px solid #2a2e35; padding: 10px; background: #15181d; }
+      .row { display: flex; justify-content: space-between; padding: 2px 0; }
+      .ask { color: #26a69a; }
+      .bid { color: #ef5350; }
+      button { cursor: pointer; padding: 6px 12px; border: none; font-weight: bold; }
+      .btn-buy { background: #ef5350; color: #fff; }
+      .btn-sell { background: #26a69a; color: #fff; }
+      input { width: 80px; background: #0d0f12; color: #fff; border: 1px solid #3a3f47; padding: 4px; }
+    </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="left">
+      <div class="panel" id="account-bar">載入帳戶中...</div>
+      <canvas id="chart" width="800" height="420"></canvas>
+      <div class="panel">
+        <div>未成交委託（點擊刪單）：</div>
+        <div id="open-orders">無</div>
+      </div>
+    </div>
+    <div id="right">
+      <div class="panel">
+        <div>五檔報價（平盤 100.00）</div>
+        <div id="asks"></div>
+        <hr style="border-color:#2a2e35" />
+        <div id="last-price" style="font-size:18px;font-weight:bold;text-align:center;">100.00</div>
+        <hr style="border-color:#2a2e35" />
+        <div id="bids"></div>
+      </div>
+      <div class="panel">
+        <div>下單面板（支援無券放空）</div>
+        <div style="margin:8px 0;">
+          價格：<input id="order-price" type="number" step="0.5" value="100" />
+          張數：<input id="order-qty" type="number" min="1" value="1" />
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn-buy" id="btn-buy">限價買進</button>
+          <button class="btn-sell" id="btn-sell">限價賣出</button>
+          <button id="btn-mkt-buy">市價買</button>
+          <button id="btn-mkt-sell">市價賣</button>
+        </div>
+        <div id="msg" style="color:#ffd54f;margin-top:6px;font-size:12px;"></div>
+      </div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
