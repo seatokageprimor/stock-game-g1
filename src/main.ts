@@ -556,7 +556,6 @@ function boot() {
       historyDays.length > 0 ? historyDays[historyDays.length - 1] : clock.tradingDay;
     const minDay = Math.max(1, oldestAvailableDay);
     const maxDay = Math.max(minDay, clock.tradingDay);
-
     const activeDay =
       flowSelectedDay === null
         ? maxDay
@@ -573,7 +572,7 @@ function boot() {
 
     flowSubtitleEl.textContent =
       flowSelectedDay !== null
-        ? `檢視歷史交易日（第 ${flowSelectedDay} 天）封存籌碼紀錄（最多保留近 60 個交易日）`
+        ? `檢視歷史交易日（第 ${flowSelectedDay} 天）封存籌碼紀錄（保留近 60 日）`
         : isClosed
           ? `盤後休息結算中（剩 ${realRemSec}s 自動進入次日交易）`
           : `目前時段：${clock.sessionLabel}（權值看外資｜中型看投信與主力｜小型看主力｜自營商避險短沖）`;
@@ -598,13 +597,10 @@ function boot() {
     flowDaySliderEl.max = String(maxDay);
     flowDaySliderEl.value = String(activeDay);
     flowDaySliderEl.disabled = minDay === maxDay;
-
     flowDayPrevBtn.disabled = activeDay <= minDay;
     flowDayNextBtn.disabled = activeDay >= maxDay;
     flowDayLabelEl.textContent =
-      flowSelectedDay === null
-        ? `第 ${maxDay} 天（今日即時）`
-        : `第 ${activeDay} 天`;
+      flowSelectedDay === null ? `第 ${maxDay} 天（今日即時）` : `第 ${activeDay} 天`;
 
     const rows = market.getDailyInstitutionalFlow(
       flowSelectedSymbol,
@@ -689,7 +685,6 @@ function boot() {
     flowSelectedDay = picked >= maxDay ? null : picked;
     renderFlowModalContent();
   };
-
   flowDayPrevBtn.onclick = () => {
     if (!gameStarted) return;
     const cur = Number(flowDaySliderEl.value);
@@ -699,7 +694,6 @@ function boot() {
       renderFlowModalContent();
     }
   };
-
   flowDayNextBtn.onclick = () => {
     if (!gameStarted) return;
     const cur = Number(flowDaySliderEl.value);
@@ -898,133 +892,108 @@ function boot() {
 
   let lastOrderTime = 0;
 
-  async function submitSide(side: OrderSide) {
+  async function sendOrder(side: OrderSide, overrideType?: OrderType) {
     if (!gameStarted) return;
-    if (market.isIndexSymbol(currentSymbol)) {
-      msgEl.textContent = '指數僅供看盤參考，請先切換至個股或指數期貨再下單';
-      return;
-    }
-
     const now = Date.now();
-    if (now - lastOrderTime < 120) return;
+    if (now - lastOrderTime < 250) return;
     lastOrderTime = now;
 
-    const type = typeSelect.value as OrderType;
-    const quantity = Math.floor(Number(qtyInput.value));
-    const price = type === 'MARKET' ? undefined : Number(priceInput.value);
-
-    if (!Number.isInteger(quantity) || quantity <= 0 || quantity > 499) {
-      msgEl.textContent = '單筆委託數量必須為 1 至 499 的整數';
-      return;
-    }
-
     try {
-      const order = await market.placeOrder({
+      const type = overrideType ?? (typeSelect.value as OrderType);
+      const price = Number(priceInput.value);
+      const qty = Number(qtyInput.value);
+
+      const placed = await market.placeOrder({
         accountId: market.getDefaultPlayerId(),
         symbol: currentSymbol,
         side,
         type,
-        price,
-        quantity,
+        price: type === 'MARKET' ? undefined : price,
+        quantity: qty,
         traderTier: 'RETAIL',
-        isPostOnly: postOnlyCheckbox.checked && (type === 'LIMIT' || type === 'ICEBERG'),
+        displayQuantity: type === 'ICEBERG' ? Math.max(1, Math.floor(qty / 3)) : undefined,
+        isPostOnly: postOnlyCheckbox.checked,
       });
-      const unit = market.isFuturesSymbol(currentSymbol) ? '口' : '張';
-      msgEl.textContent =
-        order.status === 'CANCELED'
-          ? 'Post-Only 委託已跨盤觸價，系統已自動撤單避免吃單手續費'
-          : `✅ 委託送出成功（${side === 'BUY' ? '買進' : '賣出'} ${quantity} ${unit}，狀態：${order.status}）`;
+
+      if (type === 'STOP' && placed.status === 'OPEN') {
+        prevStopOrderIds.add(placed.id);
+      }
+      msgEl.textContent = '';
       persistNow();
     } catch (err) {
-      msgEl.textContent = `❌ ${(err as Error).message}`;
+      msgEl.textContent = (err as Error).message;
     }
   }
 
-  document.getElementById('btn-buy')!.onclick = () => void submitSide('BUY');
-  document.getElementById('btn-sell')!.onclick = () => void submitSide('SELL');
+  document.getElementById('btn-buy')!.onclick = () => void sendOrder('BUY');
+  document.getElementById('btn-sell')!.onclick = () => void sendOrder('SELL');
+  document.getElementById('btn-mkt-buy')!.onclick = () => void sendOrder('BUY', 'MARKET');
+  document.getElementById('btn-mkt-sell')!.onclick = () => void sendOrder('SELL', 'MARKET');
 
-  document.querySelectorAll<HTMLButtonElement>('.quick-qty').forEach((btn) => {
-    btn.onclick = () => {
-      qtyInput.value = btn.dataset.qty ?? '1';
-    };
-  });
-
-  document.getElementById('btn-close-pos')!.onclick = async () => {
-    if (!gameStarted || market.isIndexSymbol(currentSymbol)) return;
+  document.getElementById('btn-close-all')!.onclick = async () => {
+    if (!gameStarted) return;
     try {
       const closed = await market.closePositionMarket(currentSymbol);
       const unit = market.isFuturesSymbol(currentSymbol) ? '口' : '張';
-      msgEl.textContent = `⚡ 已市價全平 ${currentSymbol} 共 ${closed} ${unit}`;
+      msgEl.textContent = `⚡ 已市價全平 ${currentSymbol} 共 ${closed.toLocaleString()} ${unit}`;
       persistNow();
     } catch (err) {
-      msgEl.textContent = `❌ ${(err as Error).message}`;
+      msgEl.textContent = (err as Error).message;
     }
   };
 
-  document.getElementById('btn-reverse-pos')!.onclick = async () => {
-    if (!gameStarted || market.isIndexSymbol(currentSymbol)) return;
+  document.getElementById('btn-reverse')!.onclick = async () => {
+    if (!gameStarted) return;
     try {
       const res = await market.reversePositionMarket(currentSymbol);
       const unit = market.isFuturesSymbol(currentSymbol) ? '口' : '張';
-      msgEl.textContent = `🔄 已反手操作：平倉 ${res.closedQty} ${unit}，反向建立 ${res.openedReverseQty} ${unit}`;
+      msgEl.textContent = `🔄 一鍵反手完成：平倉 ${res.closedQty.toLocaleString()} ${unit}，反向建立 ${res.openedReverseQty.toLocaleString()} ${unit}`;
       persistNow();
     } catch (err) {
-      msgEl.textContent = `❌ ${(err as Error).message}`;
+      msgEl.textContent = (err as Error).message;
     }
   };
 
-  document.getElementById('positions-tbody')!.onclick = async (e) => {
-    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-close-sym]');
-    if (!btn || !gameStarted) return;
-    const sym = btn.dataset.closeSym!;
-    try {
-      const closed = await market.closePositionMarket(sym);
-      const unit = market.isFuturesSymbol(sym) ? '口' : '張';
-      msgEl.textContent = `⚡ 已市價平倉 ${sym} ${closed} ${unit}`;
-      persistNow();
-    } catch (err) {
-      msgEl.textContent = `❌ ${(err as Error).message}`;
+  document.getElementById('open-orders')!.onmousedown = (e) => {
+    if (!gameStarted) return;
+    const btn = (e.target as HTMLElement).closest('button[data-id]');
+    if (!btn) return;
+    const orderId = btn.getAttribute('data-id');
+    if (orderId) {
+      prevStopOrderIds.delete(orderId);
+      void market.cancelOrder(orderId).then(() => persistNow());
+      btn.remove();
     }
   };
 
-  document.getElementById('orders-tbody')!.onclick = async (e) => {
-    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-cancel-id]');
-    if (!btn || !gameStarted) return;
-    const ok = await market.cancelOrder(btn.dataset.cancelId!);
-    msgEl.textContent = ok ? '🗑 已撤銷委託單' : '無法撤銷該委託單（可能已成交或休市中）';
-    persistNow();
-  };
+  function handleStepEvents(events: SimulationStepEvent[]) {
+    if (events.length === 0) return;
 
-  function handleSimEvents(events: SimulationStepEvent[]) {
     for (const ev of events) {
-      msgEl.textContent = ev.text;
-      if (ev.session === 'CLOSED') {
-        openFlowModal(INDEX_SYMBOL, true);
-      } else if (ev.session === 'PRE_OPEN' && flowOpenedByAuto) {
-        flowOpenedByAuto = false;
-        flowModal.style.display = 'none';
+      if (ev.session === 'PRE_OPEN') {
+        prevStopOrderIds.clear();
+        if (flowOpenedByAuto) {
+          flowModal.style.display = 'none';
+          flowOpenedByAuto = false;
+        }
+      } else if (ev.session === 'CLOSED') {
+        if (speed <= DEFAULT_SPEED) {
+          openFlowModal(INDEX_SYMBOL, true);
+        }
       }
     }
+
+    const lastEvent = events[events.length - 1];
+    msgEl.textContent = lastEvent.text;
   }
 
-  let lastFrameMs = performance.now();
-  let speedMeasureStartMs = performance.now();
-  let speedMeasureSimSec = 0;
-
-  async function advanceSimulationFrame(nowMs: number) {
-    const dtSec = Math.min(0.1, Math.max(0, (nowMs - lastFrameMs) / 1000));
-    lastFrameMs = nowMs;
-
-    if (!gameStarted || isStepping) return;
-
-    const simMultiplier = speed / BASE_REAL_SPEED;
-    pendingSteps = Math.min(MAX_PENDING_STEPS, pendingSteps + (dtSec * simMultiplier) / STEP_SEC);
-
-    if (pendingSteps < 1) return;
-
+  async function runStepsWithinBudget() {
+    if (isStepping || pendingSteps < 1) return;
     isStepping = true;
+
     const budgetStart = performance.now();
-    const botStride = BOT_TICK_EVERY[speed] ?? 1;
+    const collectedEvents: SimulationStepEvent[] = [];
+    const tickInterval = BOT_TICK_EVERY[speed] ?? 1;
 
     try {
       while (pendingSteps >= 1 && performance.now() - budgetStart < FRAME_BUDGET_MS) {
@@ -1032,305 +1001,438 @@ function boot() {
         stepCounter += 1;
 
         const { events } = market.stepSimulation(STEP_SEC);
-        speedMeasureSimSec += STEP_SEC * BASE_REAL_SPEED;
         if (events.length > 0) {
-          handleSimEvents(events);
+          collectedEvents.push(...events);
         }
 
-        if (stepCounter % botStride === 0) {
+        if (stepCounter % tickInterval === 0) {
           await bot.tick();
         }
-        await market.triggerLiquidationCheck();
+
+        const forced = await market.triggerLiquidationCheck();
+        if (forced.length > 0) {
+          const playerId = market.getDefaultPlayerId();
+          const playerForced = forced.filter((o) => o.accountId === playerId);
+          const clock = market.getGameClock();
+
+          if (playerForced.length > 0) {
+            const closedSyms = Array.from(new Set(playerForced.map((o) => o.symbol))).join(', ');
+            collectedEvents.push({
+              text: `⚠️ 保證金跌破維持門檻（期貨剩餘 < 30%），已觸發 ${closedSyms} 斷頭強制平倉！`,
+              session: clock.session,
+              tradingDay: clock.tradingDay,
+            });
+          }
+        }
+
+        market.recordPlayerDrawdownSnapshot();
       }
     } finally {
       isStepping = false;
     }
 
-    if (speed > DEFAULT_SPEED) {
-      const elapsedReal = (nowMs - speedMeasureStartMs) / 1000;
-      if (elapsedReal >= 0.8) {
-        const actualEffSpeed = Math.round(speedMeasureSimSec / elapsedReal);
-        actualSpeedLabelEl.style.display = 'inline';
-        actualSpeedLabelEl.textContent = `(實測 ${actualEffSpeed}x)`;
-        speedMeasureStartMs = nowMs;
-        speedMeasureSimSec = 0;
-      }
-    }
+    handleStepEvents(collectedEvents);
   }
 
-  function renderUI() {
+  let lastFrameTime = performance.now();
+  let lastRenderTime = 0;
+  let speedSampleStart = performance.now();
+  let speedSampleSteps = 0;
+  const RENDER_INTERVAL_MS = 100;
+
+  function renderLoop(now: number) {
+    requestAnimationFrame(renderLoop);
     if (!gameStarted) return;
 
-    const clock = market.getGameClock();
-    document.getElementById('clock-display')!.textContent =
-      `${clock.formattedTime} (${clock.sessionLabel})`;
+    const realDeltaSec = Math.max(0, (now - lastFrameTime) / 1000);
+    lastFrameTime = now;
 
-    const sent = market.getMarketSentiment();
-    const sentColor =
-      sent.fearIndex >= 68 ? '#18c964' : sent.fearIndex <= 26 ? '#ff4d4f' : '#ffd54f';
-    const sentEl = document.getElementById('sentiment-display')!;
-    sentEl.innerHTML = `情緒恐慌：<b style="color:${sentColor};">${sent.fearIndex.toFixed(1)}</b>（${sent.label}）`;
+    // 30x 等同原本遊戲預設節奏（每秒 2 步），1x 為現實 1:1
+    const effectiveMultiplier = speed / BASE_REAL_SPEED;
+    pendingSteps = Math.min(
+      MAX_PENDING_STEPS,
+      pendingSteps + (realDeltaSec * effectiveMultiplier) / STEP_SEC
+    );
 
-    const feed = market.getNewsFeed(1);
-    if (feed.length > 0) {
-      const topNews = feed[0];
-      const meta = CATEGORY_META[topNews.category] ?? { label: '快訊', bg: '#25334d' };
-      newsTickerBadgeEl.textContent = meta.label;
-      newsTickerBadgeEl.style.background = meta.bg;
-      newsTickerTextEl.textContent = `[Day ${topNews.day} ${topNews.timeLabel}] ${topNews.headline}`;
+    if (!isStepping && pendingSteps >= 1) {
+      const stepsBefore = stepCounter;
+      void runStepsWithinBudget().then(() => {
+        speedSampleSteps += stepCounter - stepsBefore;
+      });
     }
 
-    const isIdx = market.isIndexSymbol(currentSymbol);
-    const isFut = market.isFuturesSymbol(currentSymbol);
-    const refPrice = market.getRefPrice(currentSymbol);
-    const ob = market.getOrderBook(currentSymbol, 5);
-    const displayPrice =
-      ob.isSimulated && ob.simulatedPrice !== undefined ? ob.simulatedPrice : ob.lastPrice;
-    const diff = displayPrice - refPrice;
-    const diffPct = refPrice > 0 ? (diff / refPrice) * 100 : 0;
-    const cls = diff > 0.0001 ? 'c-up' : diff < -0.0001 ? 'c-down' : 'c-flat';
-    const sign = diff > 0.0001 ? '+' : '';
+    if (now - speedSampleStart >= 500) {
+      const elapsedSec = (now - speedSampleStart) / 1000;
+      const actualSpeed = ((speedSampleSteps * STEP_SEC) / elapsedSec) * BASE_REAL_SPEED;
+      speedSampleStart = now;
+      speedSampleSteps = 0;
 
-    const instMeta = market
-      .getSelectableInstruments()
-      .find((i) => i.symbol === currentSymbol);
-    qhCodeEl.textContent = `${currentSymbol} ${instMeta?.name ?? ''}`;
-    qhPriceEl.textContent = displayPrice.toFixed(2);
-    qhPriceEl.className = `qh-price ${cls}`;
-    qhChangeEl.textContent = `${sign}${diff.toFixed(2)}`;
-    qhChangeEl.className = `qh-change ${cls}`;
-    qhPctEl.textContent = `(${sign}${diffPct.toFixed(2)}%)`;
-    qhPctEl.className = `qh-pct ${cls}`;
-
-    const valBarEl = document.getElementById('valuation-bar')!;
-    if (isIdx) {
-      qhBadgeEl.textContent = market.isSectorIndexSymbol(currentSymbol) ? '產業板塊指數' : '大盤加權指數';
-      const comps = market.getSectorComponents(currentSymbol);
-      qhSubEl.textContent =
-        comps.length > 0
-          ? `成分股：${comps.map((c) => `${c.symbol} ${c.name}`).join('、')}`
-          : '全市場六檔現貨成分股總市值加權計算';
-      valBarEl.innerHTML = '僅供看盤與觀察板塊輪動';
-      orderPanelEl.style.opacity = '0.55';
-    } else if (isFut) {
-      qhBadgeEl.textContent = '指數期貨';
-      const settle = market.getFuturesSettlementInfo();
-      qhSubEl.textContent = `一點 ${FUTURES_MULTIPLIER} 元 ｜ 原始保證金 10% ｜ 每 ${settle.settleIntervalDays} 日結算（距結算 ${settle.daysUntilSettlement} 日）`;
-      valBarEl.innerHTML = settle.isSettlementDay
-        ? '<b style="color:#ffd54f;">⚖️ 今日 13:30 為期貨強制結算日</b>'
-        : `目前基準指數：<b>${market.getIndexQuote().lastPoints.toFixed(2)}</b>`;
-      orderPanelEl.style.opacity = '1';
-    } else {
-      const capTier = market.getStockCapTier(currentSymbol);
-      qhBadgeEl.textContent =
-        capTier === 'LARGE' ? '大型權值' : capTier === 'MID' ? '中型成長' : '小型題材';
-      const val = market.getStockValuation(currentSymbol);
-      if (val) {
-        qhSubEl.textContent = `股本 ${formatLotsCompact(val.fundamental.totalCapitalLots)} ｜ 流通 ${formatLotsCompact(val.fundamental.floatLots)} ｜ 市值 ${val.marketCapBillion.toFixed(1)}億`;
-        const premSign = val.premiumPct > 0 ? '+' : '';
-        valBarEl.innerHTML = `${val.fundamental.model} <b>${val.currentMultiple}x</b>（區間 ${val.fundamental.minMultiple}~${val.fundamental.maxMultiple}x）<br/>合理區間：${val.fairValueLow.toFixed(1)} ~ ${val.fairValueHigh.toFixed(1)}（溢價 ${premSign}${val.premiumPct.toFixed(1)}%）`;
+      if (speed > DEFAULT_SPEED && actualSpeed < speed * 0.9) {
+        actualSpeedLabelEl.style.display = 'inline';
+        actualSpeedLabelEl.textContent = `（實際約 ${Math.max(1, Math.round(actualSpeed))}x）`;
+      } else {
+        actualSpeedLabelEl.style.display = 'none';
       }
-      orderPanelEl.style.opacity = '1';
     }
 
-    leverageWrapEl.style.display = isFut ? 'none' : 'flex';
-    qtyUnitLabelEl.textContent = isFut ? '口' : '張';
-    if (isFut) {
-      const q = Math.max(1, Math.floor(Number(qtyInput.value) || 1));
-      const p = Number(priceInput.value) || displayPrice;
-      const reqMargin = Math.round(p * FUTURES_MULTIPLIER * FUTURES_MARGIN_RATE * q);
+    if (now - lastRenderTime < RENDER_INTERVAL_MS) return;
+    lastRenderTime = now;
+
+    if (flowModal.style.display === 'flex') {
+      renderFlowModalContent();
+    }
+    if (newsModal.style.display === 'flex') {
+      renderNewsModal();
+    }
+    if (perfModal.style.display === 'flex') {
+      renderPerfModal(false);
+    }
+    if (tradesModal.style.display === 'flex') {
+      renderTradesModal();
+    }
+
+    const latestNews = market.getNewsFeed(1)[0];
+    if (latestNews) {
+      const meta = CATEGORY_META[latestNews.category] ?? { label: '快訊', bg: '#25334d' };
+      newsTickerBadgeEl.textContent = `Day ${latestNews.day} ${meta.label}`;
+      newsTickerBadgeEl.style.background = meta.bg;
+      newsTickerBadgeEl.style.color = '#ffffff';
+      newsTickerTextEl.textContent = latestNews.headline;
+      newsTickerEl.classList.toggle('breaking-bull', latestNews.sentimentScore > 0.25);
+      newsTickerEl.classList.toggle('breaking-bear', latestNews.sentimentScore < -0.25);
+    }
+
+    const clock = market.getGameClock();
+    const realRemSec = Math.ceil((clock.remainingRealSec * BASE_REAL_SPEED) / speed);
+    document.getElementById('clock-bar')!.textContent =
+      `${clock.formattedTime} [${clock.sessionLabel}｜剩 ${realRemSec}s]`;
+
+    if (clock.session === 'TRADING' && prevStopOrderIds.size > 0) {
+      const activeStopIds = new Set(
+        market
+          .getOpenOrders()
+          .filter((o) => o.type === 'STOP')
+          .map((o) => o.id)
+      );
+      for (const id of prevStopOrderIds) {
+        if (!activeStopIds.has(id)) {
+          prevStopOrderIds.delete(id);
+          msgEl.textContent = '⚡ 觸價單（STOP）已觸發（轉市價撮合，或因保證金／部位變動自動撤單）';
+        }
+      }
+    }
+
+    const isIndex = market.isIndexSymbol(currentSymbol);
+    const isSectorIdx = market.isSectorIndexSymbol(currentSymbol);
+    const isFutures = market.isFuturesSymbol(currentSymbol);
+    const mktIdxQuote = market.getIndexQuote(INDEX_SYMBOL);
+    const sentiment = market.getMarketSentiment();
+    const ob = market.getOrderBook(currentSymbol);
+    const refPrice = market.getRefPrice(currentSymbol);
+    const acc = market.getAccountState();
+    const pos = acc.positions[currentSymbol];
+    const ratioText = acc.marginRatio !== null ? `${acc.marginRatio}%` : '-';
+
+    const idxSign = mktIdxQuote.change > 0 ? '+' : '';
+    const idxColor = mktIdxQuote.change > 0 ? '#ff4d4f' : mktIdxQuote.change < 0 ? '#18c964' : '#e6ebf5';
+    const fearColor =
+      sentiment.fearIndex >= 75
+        ? '#18c964'
+        : sentiment.fearIndex >= 60
+          ? '#ffd54f'
+          : sentiment.fearIndex <= 27
+            ? '#ff4d4f'
+            : '#a5b4fc';
+
+    document.getElementById('account-bar')!.innerHTML =
+      `可用:${formatAccountMoney(acc.freeCash)} | 淨值:${formatAccountMoney(acc.equity)} | 維持率:${ratioText} | <span style="color:${idxColor};font-weight:bold;">綜合:${mktIdxQuote.lastPoints.toFixed(2)} (${idxSign}${mktIdxQuote.change.toFixed(2)})</span> | <span style="color:${fearColor};font-weight:bold;" title="市場恐慌情緒指數 (0~100)：高恐慌將壓低本益比支撐並引發殺盤；低恐慌(貪婪)將擴張估值上緣">恐慌:${sentiment.fearIndex.toFixed(1)} [${sentiment.label}]</span>`;
+
+    qtyUnitLabelEl.textContent = isFutures ? '口數：' : '張數：';
+    leverageWrapEl.style.display = isFutures ? 'none' : 'flex';
+    if (isFutures) {
+      const previewPrice = Number(priceInput.value) > 0 ? Number(priceInput.value) : ob.lastPrice;
+      const previewQty = Math.max(1, Math.floor(Number(qtyInput.value) || 1));
+      const contractVal = Math.round(previewPrice * FUTURES_MULTIPLIER * previewQty);
+      const reqMargin = Math.round(contractVal * FUTURES_MARGIN_RATE);
+      const forceLiqMargin = Math.round(reqMargin * 0.3);
       futuresMarginPreviewEl.style.display = 'block';
-      futuresMarginPreviewEl.textContent = `預估所需原始保證金（10%）：${reqMargin.toLocaleString()} 元（斷頭線：剩餘保證金 < 30%）`;
+      futuresMarginPreviewEl.innerHTML =
+        `合約總值: ${contractVal.toLocaleString()} 元（100元/點）<br/>所需保證金(10%): <b style="color:#ffd54f;">${reqMargin.toLocaleString()} 元</b> ｜ 斷頭門檻(剩30%): <b style="color:#ff4d4f;">${forceLiqMargin.toLocaleString()} 元</b>`;
     } else {
       futuresMarginPreviewEl.style.display = 'none';
     }
 
-    const borrowEl = document.getElementById('borrow-info')!;
-    if (!isIdx && !isFut) {
-      const bStat = market.getStockBorrowStatus(currentSymbol);
-      borrowEl.textContent = `自營商可用放空券源：${bStat.availableBorrowLots.toLocaleString()} 張（券源池 ${bStat.targetPoolLots.toLocaleString()} 張）`;
+    const liqText = pos
+      ? pos.liquidationPrice !== undefined
+        ? `${pos.liquidationPrice}`
+        : '多倉依整體維持率'
+      : '-';
+
+    const settleInfo = market.getFuturesSettlementInfo();
+    const settleTag = settleInfo.isSettlementDay
+      ? '<span style="color:#ff4d4f;font-weight:bold;">今日 13:30 結算</span>'
+      : `距結算還有 <b>${settleInfo.daysUntilSettlement}</b> 天（每10日結算）`;
+
+    const valuation = market.getStockValuation(currentSymbol);
+    const valBadgeHtml = isFutures
+      ? (() => {
+          const basis = Math.round((ob.lastPrice - mktIdxQuote.lastPoints) * 100) / 100;
+          const basisSign = basis > 0 ? '+' : '';
+          const basisCol = basis > 0 ? '#ff4d4f' : basis < 0 ? '#18c964' : '#9aa5be';
+          return ` ｜ <span style="color:#f59f00;">[每點100元｜保證金10%｜剩餘<30%斷頭]</span> ｜ 基差:<span style="color:${basisCol};font-weight:bold;">${basisSign}${basis.toFixed(2)}點</span> ｜ ${settleTag}`;
+        })()
+      : valuation
+        ? (() => {
+            const f = valuation.fundamental;
+            const capTier = market.getStockCapTier(currentSymbol);
+            const capLabel = capTier === 'LARGE' ? '權值' : capTier === 'MID' ? '中型' : '小型';
+            const sectorTag = SECTOR_SHORT_NAME[f.sector] ?? f.sector;
+            const multType = f.model === 'PB' ? 'PB' : 'PE';
+            const metricLabel = `${multType}:${valuation.currentMultiple.toFixed(1)}x (基準${f.minMultiple}~${f.maxMultiple}x)`;
+            const baseMetric = f.model === 'PB' ? `淨值:${f.bvps.toFixed(1)}` : `EPS:${f.eps.toFixed(2)}`;
+            const isUnderBand = ob.lastPrice < valuation.fairValueLow;
+            const isOverBand = ob.lastPrice > valuation.fairValueHigh;
+            const premColor = isUnderBand ? '#18c964' : isOverBand ? '#ff4d4f' : '#9aa5be';
+            const premTag = isUnderBand ? '低於區間' : isOverBand ? '高於區間' : '區間內';
+            const capText = `股本:${formatLotsCompact(f.totalCapitalLots)} / 流通:${formatLotsCompact(f.floatLots)} (${valuation.marketCapBillion.toLocaleString()}億)`;
+            const newsTag =
+              valuation.news.sentimentScore > 0.05
+                ? ` | <span style="color:#ff4d4f;">📰利多(+${valuation.news.sentimentScore.toFixed(2)})</span>`
+                : valuation.news.sentimentScore < -0.05
+                  ? ` | <span style="color:#18c964;">📰利空(${valuation.news.sentimentScore.toFixed(2)})</span>`
+                  : '';
+            return ` ｜ <span style="color:#a5b4fc;">[${sectorTag}·${capLabel}] ${baseMetric} (${metricLabel}) ｜ 動態區間:${valuation.fairValueLow.toFixed(0)}~${valuation.fairValueHigh.toFixed(0)} <span style="color:${premColor};">[${premTag}]</span> ｜ <span style="color:#94a3b8;">${capText}</span>${newsTag}</span>`;
+          })()
+        : '';
+
+    const posText = isIndex
+      ? isSectorIdx
+        ? `板塊指數看盤模式（成分股 ${market.getSectorComponents(currentSymbol).length} 檔加權計算｜成交量單位：億元）`
+        : `大盤指數看盤模式（六大板塊 ${market.getRegisteredSymbols().filter((s) => !s.isFutures).length} 檔成分股加權計算｜成交量單位：億元）`
+      : isFutures
+        ? pos
+          ? (() => {
+              const initM = pos.initialMargin ?? 0;
+              const remMargin = initM + pos.unrealizedPnl;
+              const remPct = initM > 0 ? Math.round((remMargin / initM) * 1000) / 10 : 100;
+              const remColor = remPct < 45 ? '#ff4d4f' : '#ffd54f';
+              return `期貨持倉: ${pos.quantity}口 | 均價: ${pos.averageEntryPrice} | 未實現: ${pos.unrealizedPnl.toLocaleString()} | 保證金剩餘: <span style="color:${remColor};font-weight:bold;">${remPct}%</span> | 斷頭點位: ${liqText}`;
+            })()
+          : '空手（指數期貨 IDXF）'
+        : pos
+          ? `持倉: ${pos.quantity}張 | 均價: ${pos.averageEntryPrice} | 未實現: ${pos.unrealizedPnl.toLocaleString()} | 預估強平: ${liqText}`
+          : '空手';
+
+    document.getElementById('position-bar')!.innerHTML = `${posText}${valBadgeHtml}`;
+
+    if (isFutures) {
+      qhBadgeEl.textContent = '期';
+      qhBadgeEl.style.background = '#e67700';
+    } else if (isSectorIdx) {
+      qhBadgeEl.textContent = '類';
+      qhBadgeEl.style.background = '#0ca678';
+    } else if (isIndex) {
+      qhBadgeEl.textContent = '指';
+      qhBadgeEl.style.background = '#1971c2';
     } else {
-      borrowEl.textContent = '';
+      qhBadgeEl.textContent = '市';
+      qhBadgeEl.style.background = '#6741d9';
+    }
+    qhCodeEl.textContent = currentSymbol;
+
+    const activePrice =
+      ob.isSimulated && ob.simulatedPrice !== undefined ? ob.simulatedPrice : ob.lastPrice;
+    const diff = activePrice - refPrice;
+    const pct = refPrice > 0 ? (diff / refPrice) * 100 : 0;
+    const isUp = diff > 0.0001;
+    const isDown = diff < -0.0001;
+    const isLimitUp = !isIndex && activePrice >= ob.limitUp;
+    const isLimitDown = !isIndex && activePrice <= ob.limitDown;
+
+    const colorCls = isUp ? 'c-up' : isDown ? 'c-down' : 'c-flat';
+    const bgCls = !ob.isSimulated ? (isLimitUp ? 'bg-limit-up' : isLimitDown ? 'bg-limit-down' : '') : '';
+
+    qhPriceEl.className = `${colorCls} ${bgCls}`.trim();
+    qhPriceEl.textContent = activePrice.toFixed(2);
+
+    const bookUnit = isFutures ? '口' : '張';
+
+    if (isIndex) {
+      qhSubEl.textContent = isSectorIdx
+        ? `昨收 ${refPrice.toFixed(2)} 點 ｜ 板塊成分股市值加權`
+        : `昨收 ${refPrice.toFixed(2)} 點 ｜ 全市場六大板塊加權`;
+    } else if (ob.isSimulated) {
+      const simVol = ob.simulatedVolume ?? 0;
+      qhSubEl.innerHTML = `<span class="c-sim">⏳ 試撮中 (量 ${simVol}${bookUnit})</span> ｜ 昨收 ${refPrice.toFixed(2)}`;
+    } else {
+      qhSubEl.textContent = `昨收 ${refPrice.toFixed(2)} ｜ 漲停 ${ob.limitUp.toFixed(2)} / 跌停 ${ob.limitDown.toFixed(2)}`;
     }
 
-    const volUnit = isIdx ? '億' : isFut ? '口' : '張';
+    const arrow = isUp ? '▲' : isDown ? '▼' : '—';
+    qhChangeEl.className = colorCls;
+    qhChangeEl.textContent = `${arrow}${Math.abs(diff).toFixed(2)}`;
+
+    qhPctEl.className = colorCls;
+    qhPctEl.textContent = `(${Math.abs(pct).toFixed(2)}%)`;
+
+    const lastPriceEl = document.getElementById('last-price')!;
+    const openTradesBtn = document.getElementById('btn-open-trades')!;
+    canvas.classList.toggle('limit-up-border', isLimitUp && !ob.isSimulated);
+    canvas.classList.toggle('limit-down-border', isLimitDown && !ob.isSimulated);
+
+    if (isIndex) {
+      orderPanelEl.style.opacity = '0.45';
+      orderPanelEl.style.pointerEvents = 'none';
+      openTradesBtn.style.display = 'none';
+      lastPriceEl.className = colorCls;
+      lastPriceEl.textContent = isSectorIdx
+        ? `板塊指數 ${activePrice.toFixed(2)} 點`
+        : `大盤指數 ${activePrice.toFixed(2)} 點`;
+
+      const compStocks = isSectorIdx
+        ? market.getSectorComponents(currentSymbol)
+        : market.getRegisteredSymbols().filter((s) => !s.isFutures);
+      const half = Math.ceil(compStocks.length / 2);
+      const renderCompRow = (s: { symbol: string; name: string }) => {
+        const sob = market.getOrderBook(s.symbol);
+        const sref = market.getRefPrice(s.symbol);
+        const spct = sref > 0 ? ((sob.lastPrice - sref) / sref) * 100 : 0;
+        const cls = spct > 0.01 ? 'bid' : spct < -0.01 ? 'ask' : '';
+        const sign = spct > 0 ? '+' : '';
+        return `<div class="row ${cls}"><span>${s.symbol} ${s.name}</span><span>${sob.lastPrice.toFixed(2)} (${sign}${spct.toFixed(2)}%)</span></div>`;
+      };
+      document.getElementById('asks')!.innerHTML = compStocks.slice(0, half).map(renderCompRow).join('');
+      document.getElementById('bids')!.innerHTML = compStocks.slice(half).map(renderCompRow).join('');
+      document.getElementById('trade-tape')!.innerHTML = isSectorIdx
+        ? '<div style="color:#8b98b8;font-size:12px;text-align:center;padding:16px;">板塊指數由該產業成分股市值加權即時計算<br/>（不可直接買賣，請切換至個股或指數期貨下單）</div>'
+        : '<div style="color:#8b98b8;font-size:12px;text-align:center;padding:16px;">綜合指數由所有成分股市值加權即時計算<br/>（不可直接買賣，請切換至指數期貨 IDXF 操作大盤多空）</div>';
+      document.getElementById('open-orders')!.textContent = '指數無委託單';
+    } else {
+      orderPanelEl.style.opacity = '1';
+      orderPanelEl.style.pointerEvents = 'auto';
+      openTradesBtn.style.display = 'inline';
+
+      if (ob.isSimulated) {
+        lastPriceEl.className = 'sim-lamp';
+        lastPriceEl.textContent = `⏳ 試撮 ${activePrice.toFixed(2)} (量 ${ob.simulatedVolume ?? 0}${bookUnit})`;
+      } else {
+        const badge = isLimitUp ? '🔥 漲停 ' : isLimitDown ? '❄️ 跌停 ' : '';
+        lastPriceEl.className = colorCls;
+        lastPriceEl.textContent = `${badge}成交 ${ob.lastPrice.toFixed(2)} ｜ 價差 ${ob.spread}`;
+      }
+
+      const maxBookVol = Math.max(
+        ...ob.asks.map((l) => l.visibleQuantity),
+        ...ob.bids.map((l) => l.visibleQuantity),
+        1
+      );
+
+      const asksHtml = [...ob.asks]
+        .reverse()
+        .map((l) => {
+          const pctBar = Math.min(100, Math.round((l.visibleQuantity / maxBookVol) * 100));
+          const priceLabel = l.isMarket
+            ? `賣 <span class="mkt-tag">市價</span> (${l.price.toFixed(2)})`
+            : `賣 ${l.price.toFixed(2)}`;
+          return `<div class="row ask clickable-book" data-price="${l.price}" title="點擊帶入賣價 ${l.price.toFixed(2)}">
+            <div class="vol-bar" style="width:${pctBar}%;"></div>
+            <span>${priceLabel}</span>
+            <span>${l.visibleQuantity}${bookUnit} (${l.orderCount}筆)</span>
+          </div>`;
+        })
+        .join('');
+      document.getElementById('asks')!.innerHTML = asksHtml || '<div class="row">無賣單</div>';
+
+      const bidsHtml = ob.bids
+        .map((l) => {
+          const pctBar = Math.min(100, Math.round((l.visibleQuantity / maxBookVol) * 100));
+          const priceLabel = l.isMarket
+            ? `買 <span class="mkt-tag">市價</span> (${l.price.toFixed(2)})`
+            : `買 ${l.price.toFixed(2)}`;
+          return `<div class="row bid clickable-book" data-price="${l.price}" title="點擊帶入買價 ${l.price.toFixed(2)}">
+            <div class="vol-bar" style="width:${pctBar}%;"></div>
+            <span>${priceLabel}</span>
+            <span>${l.visibleQuantity}${bookUnit} (${l.orderCount}筆)</span>
+          </div>`;
+        })
+        .join('');
+      document.getElementById('bids')!.innerHTML = bidsHtml || '<div class="row">無買單</div>';
+
+      const recentTrades = market.getRecentTrades(currentSymbol, 5);
+      const tapeHtml = [...recentTrades]
+        .reverse()
+        .map((t) => {
+          const timeStr = t.timeLabel ?? '--:--:--';
+          const bidStr = t.bestBid !== undefined ? t.bestBid.toFixed(2) : '-';
+          const askStr = t.bestAsk !== undefined ? t.bestAsk.toFixed(2) : '-';
+          const tickCls =
+            t.aggressorSide === 'BUY'
+              ? 'tick-up'
+              : t.aggressorSide === 'SELL'
+                ? 'tick-down'
+                : 'tick-flat';
+          return `<div class="tape-row" data-price="${t.price}" title="點擊帶入成交價 ${t.price.toFixed(2)}">
+            <span>${timeStr}</span>
+            <span class="bid">${bidStr}</span>
+            <span class="ask">${askStr}</span>
+            <span class="${tickCls}">${t.price.toFixed(2)}</span>
+            <span class="${tickCls}">${t.quantity}</span>
+          </div>`;
+        })
+        .join('');
+      document.getElementById('trade-tape')!.innerHTML =
+        tapeHtml || '<div style="color:#6e7681;font-size:12px;text-align:center;padding:8px;">尚無成交明細</div>';
+
+      const openOrders = market.getOpenOrders(currentSymbol);
+      const openEl = document.getElementById('open-orders')!;
+      openEl.innerHTML = openOrders.length
+        ? openOrders
+            .map((o) => {
+              const rem = o.quantity - o.filledQuantity;
+              const sideText = o.side === 'BUY' ? '買' : '賣';
+              let label = `[${o.type}/${sideText}] ${o.price}`;
+              if (o.type === 'MARKET') {
+                label = `[市價/${sideText}] (${o.price})`;
+              } else if (o.type === 'STOP') {
+                const cond = o.side === 'BUY' ? `≥${o.price}` : `≤${o.price}`;
+                label = `[觸價/${sideText}] 觸發${cond}`;
+              } else if (o.type === 'ICEBERG') {
+                label = `[冰山/${sideText}] ${o.price}`;
+              }
+              const btnBg = o.type === 'STOP' ? '#3b2e1e' : '#232d42';
+              const btnColor = o.type === 'STOP' ? '#ffd54f' : '#e6ebf5';
+              return `<button data-id="${o.id}" style="margin:2px;background:${btnBg};color:${btnColor};">${label} x ${rem}${bookUnit} (刪)</button>`;
+            })
+            .join('')
+        : '無';
+    }
+
+    const volUnit = isIndex ? '億' : isFutures ? '口' : '張';
     if (currentViewMode === 'INTRADAY') {
       renderer.renderIntraday(
         market.getIntradayPoints(currentSymbol),
         refPrice,
         ob.limitUp,
         ob.limitDown,
-        displayPrice,
+        ob.lastPrice,
         chartHoverX,
         volUnit
       );
     } else {
       renderer.renderCandles(
-        market.getCandles(currentSymbol, 120, currentViewMode),
-        displayPrice,
+        market.getCandles(currentSymbol, 200, currentViewMode),
+        ob.lastPrice,
         chartHoverX,
         volUnit
       );
     }
-
-    const obLimitsEl = document.getElementById('ob-limits')!;
-    const asksEl = document.getElementById('asks')!;
-    const bidsEl = document.getElementById('bids')!;
-    const lastPriceEl = document.getElementById('last-price')!;
-    const tapeEl = document.getElementById('trade-tape')!;
-
-    if (isIdx) {
-      obLimitsEl.textContent = `漲停 ${ob.limitUp.toFixed(2)} / 跌停 ${ob.limitDown.toFixed(2)}`;
-      asksEl.innerHTML = '<div style="color:#64748b;padding:12px;text-align:center;">指數無五檔委託簿</div>';
-      bidsEl.innerHTML = '';
-      lastPriceEl.innerHTML = `<span>指數：${displayPrice.toFixed(2)}</span><span></span>`;
-      tapeEl.innerHTML = '';
-    } else {
-      obLimitsEl.textContent = `漲停 ${ob.limitUp.toFixed(2)} / 跌停 ${ob.limitDown.toFixed(2)}`;
-      const maxVol = Math.max(
-        1,
-        ...ob.asks.map((a) => a.visibleQuantity),
-        ...ob.bids.map((b) => b.visibleQuantity)
-      );
-
-      const paddedAsks = [...ob.asks].reverse();
-      asksEl.innerHTML =
-        paddedAsks.length === 0
-          ? '<div style="color:#64748b;padding:8px;text-align:center;">無賣盤掛單</div>'
-          : paddedAsks
-              .map((lvl) => {
-                const wPct = Math.min(100, Math.round((lvl.visibleQuantity / maxVol) * 100));
-                const mktTag = lvl.isMarket ? ' [市]' : '';
-                return `<div class="ob-row" data-price="${lvl.price}">
-                  <div class="ob-bar ask" style="width:${wPct}%;"></div>
-                  <span class="ask">${lvl.price.toFixed(2)}${mktTag}</span>
-                  <span style="text-align:right;color:#e2e8f0;">${lvl.visibleQuantity.toLocaleString()}</span>
-                  <span style="text-align:right;color:#64748b;">(${lvl.orderCount})</span>
-                </div>`;
-              })
-              .join('');
-
-      bidsEl.innerHTML =
-        ob.bids.length === 0
-          ? '<div style="color:#64748b;padding:8px;text-align:center;">無買盤掛單</div>'
-          : ob.bids
-              .map((lvl) => {
-                const wPct = Math.min(100, Math.round((lvl.visibleQuantity / maxVol) * 100));
-                const mktTag = lvl.isMarket ? ' [市]' : '';
-                return `<div class="ob-row" data-price="${lvl.price}">
-                  <div class="ob-bar bid" style="width:${wPct}%;"></div>
-                  <span class="bid">${lvl.price.toFixed(2)}${mktTag}</span>
-                  <span style="text-align:right;color:#e2e8f0;">${lvl.visibleQuantity.toLocaleString()}</span>
-                  <span style="text-align:right;color:#64748b;">(${lvl.orderCount})</span>
-                </div>`;
-              })
-              .join('');
-
-      const simTag =
-        ob.isSimulated && ob.simulatedPrice !== undefined
-          ? `試撮 ${ob.simulatedPrice.toFixed(2)} (${ob.simulatedVolume ?? 0}${volUnit})`
-          : `成交 ${ob.lastPrice.toFixed(2)}`;
-      lastPriceEl.innerHTML = `<span class="${cls}">${simTag}</span><span style="font-size:11px;color:#94a3b8;">價差 ${ob.spread.toFixed(2)}</span>`;
-
-      const recentTrades = market.getRecentTrades(currentSymbol, 18);
-      tapeEl.innerHTML = [...recentTrades]
-        .reverse()
-        .map((t) => {
-          const tCls =
-            t.aggressorSide === 'BUY'
-              ? 'tick-up'
-              : t.aggressorSide === 'SELL'
-                ? 'tick-down'
-                : 'tick-flat';
-          return `<div class="trade-row" data-price="${t.price}">
-            <span style="color:#64748b;">${t.timeLabel ?? ''}</span>
-            <span class="${tCls}" style="text-align:right;font-weight:bold;">${t.price.toFixed(2)}</span>
-            <span class="${tCls}" style="text-align:right;">${t.quantity} ${volUnit}</span>
-          </div>`;
-        })
-        .join('');
-    }
-
-    const acc = market.getAccountState();
-    document.getElementById('acc-equity')!.textContent = formatAccountMoney(acc.equity);
-    document.getElementById('acc-cash')!.textContent = formatAccountMoney(acc.freeCash);
-    const realEl = document.getElementById('acc-realized')!;
-    realEl.textContent = `${acc.realizedPnl > 0 ? '+' : ''}${formatAccountMoney(acc.realizedPnl)}`;
-    realEl.className = `acc-val ${acc.realizedPnl > 0 ? 'c-up' : acc.realizedPnl < 0 ? 'c-down' : 'c-flat'}`;
-
-    const mrText = acc.marginRatio !== null ? ` / 維持率 ${acc.marginRatio.toFixed(1)}%` : '';
-    document.getElementById('acc-bp')!.textContent = `${formatAccountMoney(acc.buyingPower)}${mrText}`;
-
-    const posEntries = Object.values(acc.positions).filter((p) => p.quantity !== 0);
-    const posTbody = document.getElementById('positions-tbody')!;
-    if (posEntries.length === 0) {
-      posTbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#64748b;">目前空手無持倉</td></tr>';
-    } else {
-      posTbody.innerHTML = posEntries
-        .map((p) => {
-          const unit = p.isFutures ? '口' : '張';
-          const curP = market.getOrderBook(p.symbol, 1).lastPrice;
-          const dirStr =
-            p.quantity > 0
-              ? `<span class="c-up">多 ${p.quantity} ${unit}</span>`
-              : `<span class="c-down">空 ${Math.abs(p.quantity)} ${unit}</span>`;
-          const uCls = p.unrealizedPnl > 0 ? 'c-up' : p.unrealizedPnl < 0 ? 'c-down' : 'c-flat';
-          const uSign = p.unrealizedPnl > 0 ? '+' : '';
-          const liqStr = p.liquidationPrice !== undefined ? p.liquidationPrice.toFixed(2) : '-';
-          return `<tr>
-            <td style="font-weight:bold;">${p.symbol}</td>
-            <td>${dirStr}</td>
-            <td>${p.averageEntryPrice.toFixed(2)}</td>
-            <td>${curP.toFixed(2)}</td>
-            <td class="${uCls}" style="font-weight:bold;">${uSign}${p.unrealizedPnl.toLocaleString()}</td>
-            <td style="color:#94a3b8;">${liqStr}</td>
-            <td><button class="btn-mini" data-close-sym="${p.symbol}">平倉</button></td>
-          </tr>`;
-        })
-        .join('');
-    }
-
-    const openOrders = market.getOpenOrders();
-    const ordTbody = document.getElementById('orders-tbody')!;
-    if (openOrders.length === 0) {
-      ordTbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#64748b;">尚無未成交委託單</td></tr>';
-    } else {
-      ordTbody.innerHTML = openOrders
-        .map((o) => {
-          const unit = market.isFuturesSymbol(o.symbol) ? '口' : '張';
-          const sideTag =
-            o.side === 'BUY'
-              ? '<span class="c-up">買進</span>'
-              : '<span class="c-down">賣出</span>';
-          const pText = o.type === 'MARKET' ? '市價' : (o.price?.toFixed(2) ?? '-');
-          return `<tr>
-            <td style="font-weight:bold;">${o.symbol}</td>
-            <td>${sideTag} (${o.type})</td>
-            <td>${pText}</td>
-            <td>${o.filledQuantity} / ${o.quantity} ${unit}</td>
-            <td>${o.status}</td>
-            <td><button class="btn-mini" data-cancel-id="${o.id}">撤單</button></td>
-          </tr>`;
-        })
-        .join('');
-    }
-
-    if (flowModal.style.display === 'flex') {
-      renderFlowModalContent();
-    }
-    if (perfModal.style.display === 'flex') {
-      renderPerfModal();
-    }
   }
 
-  function frameLoop(nowMs: number) {
-    void advanceSimulationFrame(nowMs).then(() => {
-      renderUI();
-      requestAnimationFrame(frameLoop);
-    });
-  }
-
-  requestAnimationFrame(frameLoop);
+  requestAnimationFrame(renderLoop);
 }
 
-boot();
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', boot);
+} else {
+  boot();
+}

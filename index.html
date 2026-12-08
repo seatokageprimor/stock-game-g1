@@ -2,798 +2,842 @@
 <html lang="zh-TW">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>炒股遊戲 G1 - 台股模擬交易所</title>
+    <title>股市模擬器</title>
     <style>
-      * {
-        box-sizing: border-box;
-      }
+      * { box-sizing: border-box; }
       body {
         margin: 0;
-        padding: 10px 14px;
-        background: #0b0e14;
+        background: #0d111a;
         color: #e6ebf5;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
-        font-size: 13px;
-      }
-      button,
-      select,
-      input {
-        font-family: inherit;
-        font-size: 12.5px;
-      }
-      .c-up {
-        color: #ff4d4f;
-      }
-      .c-down {
-        color: #18c964;
-      }
-      .c-flat {
-        color: #cbd5e1;
-      }
-
-      /* 頂部控制列 */
-      .topbar {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", monospace;
         display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        background: #121826;
-        border: 1px solid #222e46;
-        border-radius: 6px;
-        padding: 8px 12px;
-        margin-bottom: 8px;
+        height: 100vh;
+        overflow: hidden;
       }
-      .topbar-group {
+      #left {
+        flex: 1;
         display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 8px;
-      }
-      .btn-speed,
-      .btn-tf,
-      .btn-top {
-        background: #1b2438;
-        color: #cbd5e1;
-        border: 1px solid #2e3d5c;
-        border-radius: 4px;
-        padding: 4px 9px;
-        cursor: pointer;
-      }
-      .btn-speed:hover,
-      .btn-tf:hover,
-      .btn-top:hover {
-        background: #26334d;
-      }
-      .btn-speed.active,
-      .btn-tf.active {
-        background: #2563eb;
-        border-color: #3b82f6;
-        color: #fff;
-        font-weight: bold;
-      }
-      .clock-badge {
-        background: #172033;
-        border: 1px solid #2b3a59;
-        padding: 4px 10px;
-        border-radius: 4px;
-        font-family: monospace;
-        font-weight: bold;
-        color: #ffd54f;
-      }
-      .sentiment-badge {
-        background: #172033;
-        border: 1px solid #2b3a59;
-        padding: 4px 10px;
-        border-radius: 4px;
-        font-size: 12px;
-      }
-
-      /* 新聞跑馬燈 */
-      .news-ticker {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        background: #131a29;
-        border: 1px solid #25334d;
-        border-radius: 6px;
-        padding: 6px 12px;
-        margin-bottom: 8px;
-        cursor: pointer;
-      }
-      .news-ticker:hover {
-        border-color: #3b82f6;
-      }
-      .news-badge {
-        padding: 2px 7px;
-        border-radius: 4px;
-        font-size: 11px;
-        font-weight: bold;
-        white-space: nowrap;
-      }
-
-      /* 主三欄版面 */
-      .main-grid {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) 280px 300px;
+        flex-direction: column;
+        padding: 12px;
         gap: 10px;
-        align-items: start;
+        overflow-y: auto;
       }
-      @media (max-width: 1180px) {
-        .main-grid {
-          grid-template-columns: 1fr;
-        }
+      #right {
+        width: 355px;
+        border-left: 1px solid #232b3e;
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        overflow-y: auto;
+        background: #101520;
+      }
+      canvas {
+        border: 1px solid #232b3e;
+        border-radius: 6px;
+        width: 100%;
+        height: 390px;
+        flex-shrink: 0;
+        transition: box-shadow 0.25s, border-color 0.25s;
       }
       .panel {
-        background: #121826;
-        border: 1px solid #222e46;
+        border: 1px solid #232b3e;
         border-radius: 6px;
         padding: 10px 12px;
+        background: #141926;
+        flex-shrink: 0;
       }
 
-      /* 報價標頭 */
+      .top-meta-bar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 12px;
+        background: #121724;
+        border: 1px solid #232b3e;
+        border-radius: 6px;
+        font-size: 12.5px;
+      }
+      .meta-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+
       .quote-header {
         display: flex;
-        flex-wrap: wrap;
-        align-items: center;
         justify-content: space-between;
-        gap: 8px;
-        padding-bottom: 8px;
-        border-bottom: 1px solid #1e283d;
-        margin-bottom: 8px;
+        align-items: center;
+        background: linear-gradient(180deg, #182032 0%, #131826 100%);
+        border: 1px solid #263047;
+        border-radius: 8px;
+        padding: 12px 18px;
+        gap: 16px;
       }
       .qh-left {
         display: flex;
-        align-items: baseline;
-        gap: 10px;
+        flex-direction: column;
+        gap: 4px;
+        min-width: 135px;
       }
-      .qh-badge {
-        background: #1e293b;
-        color: #93c5fd;
-        border: 1px solid #334155;
-        padding: 2px 7px;
-        border-radius: 4px;
-        font-size: 11.5px;
-        font-weight: bold;
-      }
-      .qh-code {
-        font-size: 17px;
-        font-weight: bold;
-        color: #f8fafc;
-      }
-      .qh-price {
-        font-size: 24px;
-        font-weight: bold;
-        font-family: monospace;
-      }
-      .qh-change,
-      .qh-pct {
-        font-family: monospace;
-        font-weight: bold;
-        font-size: 14px;
-      }
-      .qh-sub {
-        font-size: 11.5px;
-        color: #8b98b8;
-        margin-top: 2px;
-      }
-
-      #chart {
-        width: 100%;
-        height: 410px;
-        display: block;
-        border-radius: 4px;
-        border: 1px solid #1f283b;
-        background: #07080a;
-      }
-
-      /* 帳戶摘要與持倉／掛單 */
-      .acc-bar {
-        display: grid;
-        grid-template-columns: repeat(4, 1fr);
-        gap: 8px;
-        margin-top: 10px;
-      }
-      .acc-item {
-        background: #0d121d;
-        border: 1px solid #1e283d;
-        border-radius: 5px;
-        padding: 6px 9px;
-      }
-      .acc-label {
-        font-size: 11px;
-        color: #8b98b8;
-      }
-      .acc-val {
-        font-family: monospace;
-        font-size: 14px;
-        font-weight: bold;
-        margin-top: 2px;
-      }
-
-      table {
-        width: 100%;
-        border-collapse: collapse;
-        font-size: 12px;
-      }
-      th,
-      td {
-        padding: 5px 6px;
-        border-bottom: 1px solid #1c2538;
-        text-align: right;
-      }
-      th:first-child,
-      td:first-child {
-        text-align: left;
-      }
-      th {
-        color: #8b98b8;
-        font-weight: 600;
-        background: #0e1320;
-      }
-
-      /* 五檔委託簿與逐筆明細 */
-      .ob-row {
-        position: relative;
-        display: grid;
-        grid-template-columns: 72px 1fr 48px;
+      .qh-name-row {
+        display: flex;
         align-items: center;
-        padding: 3px 6px;
-        font-family: monospace;
-        font-size: 12.5px;
+        gap: 6px;
         cursor: pointer;
-        border-radius: 3px;
-        margin-bottom: 2px;
-        overflow: hidden;
       }
-      .ob-row:hover {
-        background: rgba(255, 255, 255, 0.06);
+      #symbol-select {
+        appearance: none;
+        background: transparent;
+        border: none;
+        color: #ffffff;
+        font-size: 24px;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+        padding: 0;
+        cursor: pointer;
+        outline: none;
       }
-      .ob-bar {
-        position: absolute;
-        top: 0;
-        bottom: 0;
-        right: 0;
-        opacity: 0.18;
+      #symbol-select option {
+        background: #141926;
+        color: #fff;
+        font-size: 15px;
+      }
+      .qh-caret {
+        color: #8b98b8;
+        font-size: 12px;
         pointer-events: none;
       }
-      .ob-bar.ask {
-        background: #18c964;
-      }
-      .ob-bar.bid {
-        background: #ff4d4f;
-      }
-      .ask {
-        color: #18c964;
-        font-weight: bold;
-      }
-      .bid {
-        color: #ff4d4f;
-        font-weight: bold;
-      }
-      .last-bar {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        padding: 6px 8px;
-        margin: 5px 0;
-        background: #172033;
-        border: 1px solid #2b3a59;
-        border-radius: 4px;
-        font-family: monospace;
-        font-weight: bold;
-        cursor: pointer;
-      }
-
-      .trade-row {
-        display: grid;
-        grid-template-columns: 62px 1fr 64px;
-        padding: 2px 4px;
-        font-family: monospace;
-        font-size: 11.5px;
-        cursor: pointer;
-      }
-      .trade-row:hover {
-        background: rgba(255, 255, 255, 0.05);
-      }
-      .tick-up {
-        color: #ff4d4f;
-      }
-      .tick-down {
-        color: #18c964;
-      }
-      .tick-flat {
-        color: #cbd5e1;
-      }
-
-      /* 下單面板 */
-      .form-row {
+      .qh-code-row {
         display: flex;
         align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        margin-bottom: 8px;
+        gap: 7px;
       }
-      .form-row label {
-        color: #94a3b8;
-        white-space: nowrap;
-      }
-      .form-row input,
-      .form-row select {
-        width: 165px;
-        background: #0d121d;
-        color: #f8fafc;
-        border: 1px solid #2b3a59;
+      .market-badge {
+        background: #6741d9;
+        color: #ffffff;
+        font-size: 12px;
+        font-weight: 700;
+        padding: 1px 6px;
         border-radius: 4px;
-        padding: 5px 8px;
+        line-height: 1.35;
       }
-      .btn-buy {
-        flex: 1;
-        background: #d32f2f;
-        color: #fff;
-        border: none;
-        border-radius: 4px;
-        padding: 8px;
-        font-weight: bold;
-        cursor: pointer;
-      }
-      .btn-buy:hover {
-        background: #b71c1c;
-      }
-      .btn-sell {
-        flex: 1;
-        background: #2e7d32;
-        color: #fff;
-        border: none;
-        border-radius: 4px;
-        padding: 8px;
-        font-weight: bold;
-        cursor: pointer;
-      }
-      .btn-sell:hover {
-        background: #1b5e20;
-      }
-      .btn-action-sub {
-        flex: 1;
-        background: #1e293b;
-        color: #e2e8f0;
-        border: 1px solid #334155;
-        border-radius: 4px;
-        padding: 6px;
-        cursor: pointer;
-      }
-      .btn-action-sub:hover {
-        background: #2d3b52;
-      }
-      .btn-mini {
-        background: #1e293b;
-        color: #cbd5e1;
-        border: 1px solid #334155;
-        border-radius: 3px;
-        padding: 2px 6px;
-        cursor: pointer;
-        font-size: 11px;
-      }
-      .btn-mini:hover {
-        background: #334155;
+      #qh-code {
+        color: #e6ebf5;
+        font-size: 17px;
+        font-weight: 600;
+        font-family: ui-monospace, Consolas, monospace;
+        letter-spacing: 0.5px;
       }
 
-      /* 通用彈窗遮罩 */
-      .modal-backdrop {
-        display: none;
-        position: fixed;
-        inset: 0;
-        background: rgba(5, 8, 15, 0.78);
-        z-index: 999;
-        align-items: center;
-        justify-content: center;
-        padding: 16px;
-      }
-      .modal-box {
-        background: #121826;
-        border: 1px solid #2e3d5c;
-        border-radius: 8px;
-        width: 100%;
-        max-width: 780px;
-        max-height: 88vh;
+      .qh-center {
         display: flex;
         flex-direction: column;
-        padding: 14px 16px;
-        box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
+        align-items: center;
+        justify-content: center;
       }
-      .modal-header {
+      #qh-price {
+        font-size: 38px;
+        font-weight: 700;
+        font-family: ui-monospace, Consolas, monospace;
+        line-height: 1.05;
+        letter-spacing: -0.5px;
+        padding: 2px 10px;
+        border-radius: 6px;
+        transition: all 0.15s;
+      }
+      #qh-sub {
+        font-size: 11.5px;
+        color: #8b98b8;
+        margin-top: 4px;
+        font-family: ui-monospace, Consolas, monospace;
+      }
+
+      .qh-right {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        justify-content: center;
+        font-family: ui-monospace, Consolas, monospace;
+        min-width: 115px;
+      }
+      #qh-change {
+        font-size: 20px;
+        font-weight: 700;
+        line-height: 1.2;
+      }
+      #qh-pct {
+        font-size: 17px;
+        font-weight: 600;
+        margin-top: 2px;
+      }
+
+      .c-up { color: #ff4d4f; }
+      .c-down { color: #18c964; }
+      .c-flat { color: #e6ebf5; }
+      .c-sim { color: #ffd54f; }
+      .bg-limit-up {
+        background: #d92d20;
+        color: #ffffff !important;
+        box-shadow: 0 0 14px rgba(217, 45, 32, 0.65);
+      }
+      .bg-limit-down {
+        background: #0e9f6e;
+        color: #ffffff !important;
+        box-shadow: 0 0 14px rgba(14, 159, 110, 0.65);
+      }
+
+      .pos-strip {
         display: flex;
         justify-content: space-between;
         align-items: center;
-        margin-bottom: 8px;
-      }
-      .modal-body {
-        overflow-y: auto;
-        flex: 1;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 7px 12px;
+        background: #121724;
+        border: 1px solid #232b3e;
+        border-radius: 6px;
+        font-size: 12.5px;
       }
 
-      /* 籌碼分頁按鈕 */
+      .news-ticker-bar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        padding: 6px 12px;
+        background: #131a2b;
+        border: 1px solid #283552;
+        border-radius: 6px;
+        font-size: 12.5px;
+        cursor: pointer;
+        transition: border-color 0.2s, background 0.2s;
+      }
+      .news-ticker-bar:hover {
+        border-color: #4dabf7;
+        background: #172036;
+      }
+      .news-ticker-bar.breaking-bull {
+        border-color: #ff4d4f;
+        box-shadow: 0 0 12px rgba(255, 77, 79, 0.28);
+      }
+      .news-ticker-bar.breaking-bear {
+        border-color: #18c964;
+        box-shadow: 0 0 12px rgba(24, 201, 100, 0.28);
+      }
+      .news-badge {
+        font-size: 11px;
+        font-weight: 700;
+        padding: 2px 6px;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+
+      .tf-bar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        padding: 0 12px;
+        background: #141926;
+        border: 1px solid #232b3e;
+        border-radius: 6px;
+        height: 36px;
+      }
+      .tf-group {
+        display: flex;
+        gap: 18px;
+        height: 100%;
+      }
+      .btn-tf {
+        background: transparent;
+        color: #9aa5be;
+        border: none;
+        border-bottom: 2px solid transparent;
+        padding: 0 4px;
+        height: 100%;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: color 0.15s, border-color 0.15s;
+      }
+      .btn-tf:hover {
+        color: #ffffff;
+      }
+      .btn-tf.active {
+        color: #4dabf7;
+        border-bottom: 2px solid #4dabf7;
+      }
+
+      .speed-group {
+        display: inline-flex;
+        align-items: center;
+        background: #182032;
+        border: 1px solid #32405c;
+        border-radius: 4px;
+        overflow: hidden;
+      }
+      .btn-speed {
+        background: transparent;
+        color: #9aa5be;
+        border: none;
+        border-right: 1px solid #29344c;
+        border-radius: 0;
+        padding: 4px 6px;
+        font-size: 11.5px;
+        font-weight: 600;
+        font-family: ui-monospace, Consolas, monospace;
+        cursor: pointer;
+      }
+      .btn-speed:last-child {
+        border-right: none;
+      }
+      .btn-speed:hover {
+        background: #25314b;
+        color: #ffffff;
+      }
+      .btn-speed.active {
+        background: #2b3a59;
+        color: #ffd54f;
+      }
+      #actual-speed-label {
+        display: none;
+        font-size: 11px;
+        color: #ffa94d;
+        font-family: ui-monospace, Consolas, monospace;
+        white-space: nowrap;
+      }
+
+      .btn-flow {
+        background: #1b2838;
+        color: #4dabf7;
+        border: 1px solid #2d425e;
+        border-radius: 4px;
+        padding: 4px 8px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn-flow:hover {
+        background: #24364d;
+        border-color: #4dabf7;
+      }
+
+      .btn-perf {
+        background: #27223d;
+        color: #d0bfff;
+        border: 1px solid #493d75;
+        border-radius: 4px;
+        padding: 4px 8px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn-perf:hover {
+        background: #342d52;
+        border-color: #b197fc;
+      }
+
+      .row {
+        position: relative;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        height: 22px;
+        padding: 0 6px;
+        font-size: 13px;
+        font-family: ui-monospace, Consolas, monospace;
+        overflow: hidden;
+      }
+      .row.clickable-book {
+        cursor: pointer;
+        border-radius: 3px;
+        transition: background 0.1s;
+      }
+      .row.clickable-book:hover {
+        background: rgba(77, 171, 247, 0.16);
+      }
+      .row > span {
+        position: relative;
+        z-index: 1;
+      }
+      .vol-bar {
+        position: absolute;
+        top: 2px;
+        bottom: 2px;
+        right: 0;
+        z-index: 0;
+        pointer-events: none;
+        transition: width 0.12s ease-out;
+      }
+      .ask .vol-bar { background: rgba(24, 201, 100, 0.18); }
+      .bid .vol-bar { background: rgba(255, 77, 79, 0.18); }
+      .mkt-tag {
+        background: #ffd54f;
+        color: #0d111a;
+        font-size: 11px;
+        padding: 0 4px;
+        border-radius: 2px;
+        font-weight: bold;
+      }
+
+      .tape-header, .tape-row {
+        display: grid;
+        grid-template-columns: 1.05fr 0.95fr 0.95fr 0.95fr 0.7fr;
+        text-align: right;
+        font-size: 11.5px;
+        font-family: ui-monospace, Consolas, monospace;
+        padding: 2px 4px;
+      }
+      .tape-header span:first-child,
+      .tape-row span:first-child {
+        text-align: left;
+        color: #8b98b8;
+      }
+      .tape-header {
+        color: #8b98b8;
+        border-bottom: 1px solid #232b3e;
+        padding-bottom: 4px;
+        margin-bottom: 2px;
+      }
+      #trade-tape {
+        height: 112px;
+        overflow: hidden;
+        font-variant-numeric: tabular-nums;
+      }
+      .tape-row {
+        cursor: pointer;
+        border-radius: 2px;
+        height: 21px;
+        align-items: center;
+      }
+      .tape-row:nth-child(even) {
+        background: rgba(255, 255, 255, 0.02);
+      }
+      .tape-row:hover {
+        background: rgba(77, 171, 247, 0.16);
+      }
+      .tick-up { color: #ff4d4f; font-weight: bold; }
+      .tick-down { color: #18c964; font-weight: bold; }
+      .tick-flat { color: #e6ebf5; }
+
+      .tape-more-link {
+        font-size: 11.5px;
+        color: #4dabf7;
+        cursor: pointer;
+        font-weight: normal;
+      }
+      .tape-more-link:hover {
+        text-decoration: underline;
+      }
+
+      #last-price {
+        font-size: 13px;
+        font-weight: bold;
+        font-family: ui-monospace, Consolas, monospace;
+        text-align: center;
+        height: 24px;
+        line-height: 24px;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+      #last-price:hover {
+        background: rgba(255, 255, 255, 0.06);
+      }
+      #last-price.sim-lamp {
+        color: #ffd54f;
+        background: rgba(255, 213, 79, 0.12);
+        border: 1px dashed #ffd54f;
+      }
+      canvas.limit-up-border {
+        border-color: #ff4d4f;
+        box-shadow: 0 0 14px rgba(255, 77, 79, 0.35);
+      }
+      canvas.limit-down-border {
+        border-color: #18c964;
+        box-shadow: 0 0 14px rgba(24, 201, 100, 0.35);
+      }
+
+      #asks, #bids { height: 110px; display: flex; flex-direction: column; justify-content: center; overflow: hidden; }
+      #asks { justify-content: flex-end; }
+      #bids { justify-content: flex-start; }
+      .ask { color: #18c964; }
+      .bid { color: #ff4d4f; }
+      button { cursor: pointer; padding: 6px 10px; border: none; border-radius: 4px; font-weight: bold; }
+      .btn-buy { background: #e03131; color: #fff; }
+      .btn-buy:hover { background: #f03e3e; }
+      .btn-sell { background: #0ca678; color: #fff; }
+      .btn-sell:hover { background: #12b886; }
+      .btn-flat-all {
+        background: #364156;
+        color: #ffd54f;
+        border: 1px solid #526280;
+        flex: 1;
+      }
+      .btn-flat-all:hover {
+        background: #46546e;
+        border-color: #ffd54f;
+      }
+      .btn-reverse {
+        background: #46281c;
+        color: #ff922b;
+        border: 1px solid #d9480f;
+        flex: 1;
+      }
+      .btn-reverse:hover {
+        background: #5c3323;
+        border-color: #ffa94d;
+      }
+      input, select { background: #0d111a; color: #fff; border: 1px solid #2d374e; border-radius: 4px; padding: 4px 6px; }
+      input[type="number"] { width: 82px; }
+      #msg { color: #ffd54f; margin-top: 6px; font-size: 12px; min-height: 16px; }
+
+      #futures-margin-preview {
+        display: none;
+        margin: 6px 0;
+        padding: 6px 8px;
+        background: #101624;
+        border: 1px solid #2c3852;
+        border-radius: 4px;
+        font-size: 11.5px;
+        color: #cbd5e1;
+        line-height: 1.45;
+        font-family: ui-monospace, Consolas, monospace;
+      }
+
+      #start-modal, #flow-modal, #news-modal, #perf-modal, #trades-modal {
+        position: fixed;
+        inset: 0;
+        background: rgba(10, 14, 22, 0.88);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        z-index: 999;
+      }
+      #start-box {
+        background: #141926;
+        border: 1px solid #2d374e;
+        border-radius: 8px;
+        padding: 24px 28px;
+        width: 410px;
+        text-align: center;
+      }
+      .capital-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+        margin-top: 16px;
+      }
+      .btn-capital {
+        background: #1e2538;
+        color: #ffd54f;
+        border: 1px solid #34405e;
+        padding: 12px 8px;
+        font-size: 15px;
+      }
+      .btn-capital:hover {
+        background: #28324b;
+        border-color: #ffd54f;
+      }
+      .btn-capital.national-fund {
+        grid-column: span 2;
+        background: linear-gradient(135deg, #2b1d12 0%, #3d2214 100%);
+        color: #ff922b;
+        border: 1px solid #f76707;
+        font-size: 16px;
+        letter-spacing: 0.5px;
+      }
+      .btn-capital.national-fund:hover {
+        background: linear-gradient(135deg, #3b2718 0%, #522e1b 100%);
+        border-color: #ffa94d;
+        box-shadow: 0 0 14px rgba(247, 103, 7, 0.4);
+      }
+
+      /* 盤後籌碼買賣超日報卡片 */
+      #flow-box {
+        background: #141926;
+        border: 1px solid #33415c;
+        border-radius: 10px;
+        padding: 20px 24px;
+        width: 660px;
+        max-width: 94vw;
+        box-shadow: 0 12px 40px rgba(0, 0, 0, 0.65);
+      }
+      .flow-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        border-bottom: 1px solid #232b3e;
+        padding-bottom: 12px;
+      }
       .flow-tabs {
         display: flex;
         flex-wrap: wrap;
         gap: 6px;
-        margin-bottom: 8px;
+        margin: 12px 0;
       }
       .flow-tab {
-        background: #182136;
-        color: #cbd5e1;
-        border: 1px solid #2c3c5e;
-        border-radius: 4px;
-        padding: 4px 8px;
-        cursor: pointer;
-        font-size: 12px;
+        background: #1c2436;
+        color: #9aa5be;
+        border: 1px solid #2d374e;
+        padding: 5px 10px;
+        font-size: 12.5px;
+        border-radius: 5px;
       }
       .flow-tab.active {
-        background: #2563eb;
-        border-color: #3b82f6;
-        color: #fff;
-        font-weight: bold;
+        background: #25334d;
+        color: #ffd54f;
+        border-color: #ffd54f;
+      }
+      .flow-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 13px;
+        margin-top: 6px;
+      }
+      .flow-table th {
+        text-align: right;
+        color: #8b98b8;
+        font-weight: 600;
+        padding: 8px 10px;
+        border-bottom: 1px solid #2a344a;
+        background: #101520;
+      }
+      .flow-table th:first-child, .flow-table td:first-child {
+        text-align: left;
+      }
+      .flow-table td {
+        text-align: right;
+        padding: 9px 10px;
+        border-bottom: 1px solid #1e2638;
+      }
+      .flow-table tr:hover td {
+        background: rgba(255, 255, 255, 0.03);
       }
 
-      /* 戰績 KPI 卡片 */
+      /* 新聞歷史紀錄彈窗 */
+      #news-box {
+        background: #141926;
+        border: 1px solid #33415c;
+        border-radius: 10px;
+        padding: 20px 24px;
+        width: 680px;
+        max-width: 94vw;
+        max-height: 82vh;
+        display: flex;
+        flex-direction: column;
+        box-shadow: 0 12px 40px rgba(0, 0, 0, 0.65);
+      }
+      #news-list {
+        overflow-y: auto;
+        margin-top: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .news-card {
+        background: #101520;
+        border: 1px solid #232b3e;
+        border-left-width: 4px;
+        border-radius: 6px;
+        padding: 10px 12px;
+      }
+
+      /* 個人交易績效儀表板 */
+      #perf-box {
+        background: #141926;
+        border: 1px solid #3c4b69;
+        border-radius: 10px;
+        padding: 20px 24px;
+        width: 780px;
+        max-width: 95vw;
+        max-height: 90vh;
+        display: flex;
+        flex-direction: column;
+        overflow-y: auto;
+        box-shadow: 0 14px 44px rgba(0, 0, 0, 0.7);
+      }
       .perf-kpi-grid {
         display: grid;
         grid-template-columns: repeat(4, 1fr);
-        gap: 8px;
-        margin-bottom: 10px;
+        gap: 10px;
+        margin-top: 12px;
       }
       .perf-card {
-        background: #0d121d;
-        border: 1px solid #222e46;
+        background: #101520;
+        border: 1px solid #253047;
         border-radius: 6px;
-        padding: 8px 10px;
+        padding: 9px 11px;
       }
       .perf-card-label {
-        font-size: 11px;
+        font-size: 11.5px;
         color: #8b98b8;
+        margin-bottom: 3px;
       }
       .perf-card-val {
-        font-family: monospace;
-        font-size: 15px;
-        font-weight: bold;
-        margin-top: 3px;
+        font-size: 17px;
+        font-weight: 700;
+        font-family: ui-monospace, Consolas, monospace;
       }
       .perf-card-sub {
         font-size: 11px;
-        color: #64748b;
+        color: #7c88a6;
         margin-top: 2px;
+        font-family: ui-monospace, Consolas, monospace;
+      }
+      .perf-chart-section {
+        margin-top: 12px;
+        background: #101520;
+        border: 1px solid #253047;
+        border-radius: 6px;
+        padding: 10px 12px;
+      }
+      .perf-chart-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 8px;
+      }
+      #perf-pnl-canvas {
+        width: 100%;
+        height: 150px;
+        border: 1px solid #1f283b;
+        border-radius: 4px;
+        display: block;
+      }
+      .perf-table-wrap {
+        overflow-y: auto;
+        margin-top: 8px;
+        border: 1px solid #232b3e;
+        border-radius: 6px;
+        max-height: 200px;
       }
 
-      .news-card {
-        background: #0e1320;
-        border: 1px solid #1e293b;
-        border-left: 3px solid #4dabf7;
-        border-radius: 4px;
-        padding: 8px 10px;
-        margin-bottom: 8px;
+      /* 150 筆即時成交歷史彈窗 */
+      #trades-box {
+        background: #141926;
+        border: 1px solid #3c4b69;
+        border-radius: 10px;
+        padding: 20px 24px;
+        width: 640px;
+        max-width: 94vw;
+        max-height: 84vh;
+        display: flex;
+        flex-direction: column;
+        box-shadow: 0 14px 44px rgba(0, 0, 0, 0.7);
       }
-      .clickable-trade-row {
-        cursor: pointer;
-      }
-      .clickable-trade-row:hover {
-        background: rgba(255, 255, 255, 0.05);
-      }
-      .btn-capital {
-        width: 100%;
-        text-align: left;
-        background: #182238;
-        color: #f8fafc;
-        border: 1px solid #2e4066;
+      .trades-table-wrap {
+        overflow-y: auto;
+        margin-top: 12px;
+        border: 1px solid #232b3e;
         border-radius: 6px;
-        padding: 10px 14px;
-        margin-bottom: 8px;
-        cursor: pointer;
-        font-size: 13.5px;
+        max-height: 460px;
       }
-      .btn-capital:hover {
-        background: #22304f;
-        border-color: #4dabf7;
+      .trades-table-wrap .flow-table th {
+        position: sticky;
+        top: 0;
+        z-index: 2;
+      }
+      .trades-table-wrap tr.clickable-trade-row {
+        cursor: pointer;
+      }
+      .trades-table-wrap tr.clickable-trade-row:hover td {
+        background: rgba(77, 171, 247, 0.16);
       }
     </style>
   </head>
   <body>
-    <!-- 頂部控制列 -->
-    <div class="topbar">
-      <div class="topbar-group">
-        <select id="symbol-select" style="background:#0d121d;color:#fff;border:1px solid #2e3d5c;border-radius:4px;padding:4px 8px;font-weight:bold;"></select>
-        <div id="tf-group" style="display:flex;gap:4px;">
-          <button class="btn-tf active" data-tf="INTRADAY">分時</button>
-          <button class="btn-tf" data-tf="1m">1分K</button>
-          <button class="btn-tf" data-tf="5m">5分K</button>
-          <button class="btn-tf" data-tf="1D">日K</button>
-          <button class="btn-tf" data-tf="1M">月K</button>
+    <div id="start-modal">
+      <div id="start-box">
+        <div style="font-size:18px;font-weight:bold;color:#fff;">選擇初始交易本金</div>
+        <div style="font-size:12px;color:#8b98b8;margin-top:6px;">不同資金量級將影響可操作張數與指數期貨口數</div>
+        <div class="capital-grid">
+          <button class="btn-capital" data-cash="1000000">100 萬（散戶）</button>
+          <button class="btn-capital" data-cash="10000000">1,000 萬（大戶）</button>
+          <button class="btn-capital" data-cash="100000000">1 億（主力）</button>
+          <button class="btn-capital" data-cash="1000000000">10 億（巨鱷）</button>
+          <button class="btn-capital national-fund" data-cash="200000000000">🏛️ 2,000 億（主權平準基金）</button>
         </div>
-        <span id="clock-display" class="clock-badge">Day 1  08:30:00 (開盤試撮)</span>
-      </div>
-
-      <div class="topbar-group">
-        <span id="sentiment-display" class="sentiment-badge">情緒恐慌：40.0（中性觀望）</span>
-        <div id="speed-group" style="display:flex;align-items:center;gap:4px;">
-          <button class="btn-speed" data-speed="1">1x</button>
-          <button class="btn-speed" data-speed="10">10x</button>
-          <button class="btn-speed active" data-speed="30">30x</button>
-          <button class="btn-speed" data-speed="100">100x</button>
-          <button class="btn-speed" data-speed="300">300x</button>
-          <span id="actual-speed-label" style="display:none;font-size:11.5px;color:#ffd54f;font-family:monospace;margin-left:4px;"></span>
-        </div>
-        <button id="btn-open-flow" class="btn-top">📊 籌碼買賣超</button>
-        <button id="btn-open-perf" class="btn-top">🏆 戰績損益</button>
-        <button id="btn-reset" class="btn-top" style="color:#fca5a5;">↺ 重開新局</button>
       </div>
     </div>
 
-    <!-- 即時新聞跑馬燈 -->
-    <div id="news-ticker" class="news-ticker" title="點擊查看完整歷史新聞紀錄">
-      <span id="news-ticker-badge" class="news-badge" style="background:#25334d;color:#fff;">市場快訊</span>
-      <span id="news-ticker-text" style="color:#e2e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">目前無重大突發消息（點擊查看消息面紀錄流）</span>
-    </div>
-
-    <!-- 主畫面三欄 -->
-    <div class="main-grid">
-      <!-- 左欄：報價標頭 + Canvas 走勢圖 + 帳戶資產與持倉／掛單 -->
-      <div>
-        <div class="panel">
-          <div class="quote-header">
-            <div>
-              <div class="qh-left">
-                <span id="qh-badge" class="qh-badge">大型權值</span>
-                <span id="qh-code" class="qh-code">1001 晶圓加工製造</span>
-                <span id="qh-price" class="qh-price c-flat">680.00</span>
-                <span id="qh-change" class="qh-change c-flat">0.00</span>
-                <span id="qh-pct" class="qh-pct c-flat">(0.00%)</span>
-              </div>
-              <div id="qh-sub" class="qh-sub">股本 259.0萬張 ｜ 流通 210.0萬張 ｜ 市值 1761.2億</div>
-            </div>
-            <div id="valuation-bar" style="font-size:12px;color:#94a3b8;text-align:right;"></div>
-          </div>
-
-          <canvas id="chart" width="820" height="410"></canvas>
-        </div>
-
-        <!-- 帳戶資金看板 -->
-        <div class="acc-bar">
-          <div class="acc-item">
-            <div class="acc-label">總資產淨值（Equity）</div>
-            <div id="acc-equity" class="acc-val">1,000,000</div>
-          </div>
-          <div class="acc-item">
-            <div class="acc-label">可用現金（Free Cash）</div>
-            <div id="acc-cash" class="acc-val">1,000,000</div>
-          </div>
-          <div class="acc-item">
-            <div class="acc-label">已實現損益</div>
-            <div id="acc-realized" class="acc-val c-flat">0</div>
-          </div>
-          <div class="acc-item">
-            <div class="acc-label">剩餘購買力／維持率</div>
-            <div id="acc-bp" class="acc-val">2,000,000</div>
-          </div>
-        </div>
-
-        <!-- 持倉部位與未成交委託 -->
-        <div class="panel" style="margin-top:10px;">
-          <div style="font-weight:bold;margin-bottom:6px;color:#cbd5e1;">📌 目前持倉部位</div>
-          <table>
-            <thead>
-              <tr>
-                <th>標的</th>
-                <th>方向／數量</th>
-                <th>均價</th>
-                <th>現價</th>
-                <th>未實現損益</th>
-                <th>預估強平價</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="positions-tbody">
-              <tr><td colspan="7" style="text-align:center;color:#64748b;">目前空手無持倉</td></tr>
-            </tbody>
-          </table>
-
-          <div style="font-weight:bold;margin:12px 0 6px;color:#cbd5e1;">📋 活躍委託掛單</div>
-          <table>
-            <thead>
-              <tr>
-                <th>標的</th>
-                <th>買賣／類型</th>
-                <th>委託價</th>
-                <th>已成／總量</th>
-                <th>狀態</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="orders-tbody">
-              <tr><td colspan="6" style="text-align:center;color:#64748b;">尚無未成交委託單</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- 中欄：五檔委託簿 + 即時逐筆明細 -->
-      <div class="panel">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-          <span style="font-weight:bold;color:#cbd5e1;">📊 五檔最佳委託簿</span>
-          <span id="ob-limits" style="font-size:11px;color:#8b98b8;">漲停 - / 跌停 -</span>
-        </div>
-        <div id="asks"></div>
-        <div id="last-price" class="last-bar" title="點擊帶入成交價格">
-          <span>成交價：-</span>
-          <span style="font-size:11px;color:#94a3b8;">價差 -</span>
-        </div>
-        <div id="bids"></div>
-
-        <div style="display:flex;justify-content:space-between;align-items:center;margin:12px 0 6px;">
-          <span style="font-weight:bold;color:#cbd5e1;">⚡ 最新逐筆成交</span>
-          <button id="btn-open-trades" class="btn-mini">展開 150 筆明細</button>
-        </div>
-        <div id="trade-tape" style="max-height:220px;overflow-y:auto;"></div>
-      </div>
-
-      <!-- 右欄：交易下單面板 -->
-      <div id="order-panel" class="panel">
-        <div style="font-weight:bold;font-size:14px;margin-bottom:10px;color:#f8fafc;">🎯 委託下單面板</div>
-
-        <div id="leverage-wrap" class="form-row">
-          <label for="leverage-select">現貨融資槓桿：</label>
-          <select id="leverage-select">
-            <option value="1">1x（無槓桿現股）</option>
-            <option value="2" selected>2x（標準融資融券）</option>
-            <option value="3">3x（積極信用）</option>
-            <option value="5">5x（高槓桿）</option>
-            <option value="10">10x（極限融資）</option>
-          </select>
-        </div>
-
-        <div class="form-row">
-          <label for="order-type">委託條件：</label>
-          <select id="order-type">
-            <option value="LIMIT" selected>限價單（LIMIT）</option>
-            <option value="MARKET">市價單（MARKET）</option>
-            <option value="STOP">觸價停損單（STOP）</option>
-            <option value="ICEBERG">冰山隱藏單（ICEBERG）</option>
-          </select>
-        </div>
-
-        <div class="form-row">
-          <label for="order-price">委託價格：</label>
-          <input id="order-price" type="number" step="1" min="0.01" value="680" />
-        </div>
-
-        <div class="form-row">
-          <label for="order-qty">委託數量（<span id="qty-unit-label">張</span>）：</label>
-          <input id="order-qty" type="number" step="1" min="1" max="499" value="1" />
-        </div>
-
-        <div style="display:flex;gap:4px;margin-bottom:8px;">
-          <button type="button" class="btn-mini quick-qty" data-qty="1">1</button>
-          <button type="button" class="btn-mini quick-qty" data-qty="5">5</button>
-          <button type="button" class="btn-mini quick-qty" data-qty="10">10</button>
-          <button type="button" class="btn-mini quick-qty" data-qty="50">50</button>
-          <button type="button" class="btn-mini quick-qty" data-qty="100">100</button>
-          <button type="button" class="btn-mini quick-qty" data-qty="499">499</button>
-        </div>
-
-        <div id="futures-margin-preview" style="display:none;font-size:11.5px;color:#ffd54f;background:#172033;border:1px solid #2b3a59;border-radius:4px;padding:6px 8px;margin-bottom:8px;"></div>
-
-        <div class="form-row" style="justify-content:flex-start;">
-          <input id="post-only" type="checkbox" style="width:auto;" />
-          <label for="post-only" style="cursor:pointer;">僅掛單不吃單（Post-Only 享退佣）</label>
-        </div>
-
-        <div style="display:flex;gap:8px;margin-top:10px;">
-          <button id="btn-buy" class="btn-buy">買進 / 做多</button>
-          <button id="btn-sell" class="btn-sell">賣出 / 放空</button>
-        </div>
-
-        <div style="display:flex;gap:8px;margin-top:8px;">
-          <button id="btn-close-pos" class="btn-action-sub">⚡ 一鍵市價全平</button>
-          <button id="btn-reverse-pos" class="btn-action-sub">🔄 一鍵市價反手</button>
-        </div>
-
-        <div id="borrow-info" style="margin-top:10px;font-size:11.5px;color:#8b98b8;"></div>
-        <div id="msg" style="margin-top:8px;min-height:18px;font-size:12px;color:#ffd54f;line-height:1.4;"></div>
-      </div>
-    </div>
-
-    <!-- 開局資金選擇彈窗 -->
-    <div id="start-modal" class="modal-backdrop">
-      <div class="modal-box" style="max-width:440px;">
-        <div class="modal-header">
-          <div style="font-size:16px;font-weight:bold;color:#ffd54f;">🚀 歡迎來到《炒股遊戲 G1》</div>
-        </div>
-        <div style="color:#cbd5e1;margin-bottom:12px;line-height:1.5;">
-          請選擇您的初始交易本金（系統內建外資雙長線、主動／被動 ETF、CTA 趨勢基金、隔日衝大戶與自營商券源生態）：
-        </div>
-        <button class="btn-capital" data-cash="1000000"><b>100 萬（散戶起步）</b> — 適合練習波段與期貨短線</button>
-        <button class="btn-capital" data-cash="10000000"><b>1,000 萬（中實戶）</b> — 靈活操作中小型飆股與期指</button>
-        <button class="btn-capital" data-cash="1000000000"><b>10 億（主力作手）</b> — 足以撼動中小型股五檔盤口</button>
-      </div>
-    </div>
-
-    <!-- 籌碼買賣超彈窗（含天數滑動拉條） -->
-    <div id="flow-modal" class="modal-backdrop">
-      <div class="modal-box">
-        <div class="modal-header">
+    <div id="flow-modal">
+      <div id="flow-box">
+        <div class="flow-header">
           <div>
-            <div id="flow-title" style="font-size:15px;font-weight:bold;color:#f8fafc;">📊 籌碼買賣超日報</div>
-            <div id="flow-subtitle" style="font-size:11.5px;color:#8b98b8;margin-top:2px;"></div>
+            <div id="flow-title" style="font-size:17px;font-weight:bold;color:#fff;">📊 盤後籌碼買賣超日報</div>
+            <div id="flow-subtitle" style="font-size:12px;color:#8b98b8;margin-top:3px;">盤後休息時間（13:30）自動結算當日各角色進出與均價</div>
           </div>
-          <button id="btn-flow-close" class="btn-top">✕ 關閉</button>
+          <div style="display:flex;gap:8px;">
+            <button id="btn-flow-close" style="background:#2b3447;color:#e6ebf5;">關閉</button>
+          </div>
         </div>
-
-        <div id="flow-tabs" class="flow-tabs"></div>
-
-        <!-- 天數滑動拉條控制列（第一天、第二天...） -->
-        <div id="flow-day-control" style="display:flex;align-items:center;gap:10px;margin:4px 0 10px;padding:8px 12px;background:#0d121d;border:1px solid #25334d;border-radius:6px;">
+        <div class="flow-tabs" id="flow-tabs"></div>
+        <div id="flow-day-control" style="display:flex;align-items:center;gap:10px;margin:8px 0 6px;padding:7px 12px;background:#101520;border:1px solid #2d374e;border-radius:6px;">
           <span style="font-size:12px;color:#8b98b8;white-space:nowrap;">查詢天數：</span>
-          <button type="button" id="btn-flow-day-prev" class="btn-mini" style="padding:3px 9px;font-weight:bold;">◀</button>
-          <input
-            type="range"
-            id="flow-day-slider"
-            min="1"
-            max="1"
-            value="1"
-            step="1"
-            style="flex:1;accent-color:#3b82f6;cursor:pointer;"
-          />
-          <button type="button" id="btn-flow-day-next" class="btn-mini" style="padding:3px 9px;font-weight:bold;">▶</button>
-          <span id="flow-day-label" style="min-width:136px;text-align:right;font-size:12.5px;font-weight:bold;color:#ffd54f;font-family:monospace;">第 1 天（今日即時）</span>
+          <button type="button" id="btn-flow-day-prev" style="background:#1c2436;color:#e6ebf5;border:1px solid #2d374e;padding:2px 8px;">◀</button>
+          <input type="range" id="flow-day-slider" min="1" max="1" value="1" step="1" style="flex:1;accent-color:#ffd54f;cursor:pointer;" />
+          <button type="button" id="btn-flow-day-next" style="background:#1c2436;color:#e6ebf5;border:1px solid #2d374e;padding:2px 8px;">▶</button>
+          <span id="flow-day-label" style="min-width:130px;text-align:right;font-size:12.5px;font-weight:bold;color:#ffd54f;font-family:monospace;">第 1 天（今日即時）</span>
         </div>
-
-        <div class="modal-body">
-          <table>
-            <thead id="flow-thead"></thead>
-            <tbody id="flow-tbody"></tbody>
-          </table>
-        </div>
+        <table class="flow-table">
+          <thead id="flow-thead">
+            <tr>
+              <th>參與角色</th>
+              <th>買進金額</th>
+              <th>賣出金額</th>
+              <th>淨買賣超（億）</th>
+            </tr>
+          </thead>
+          <tbody id="flow-tbody"></tbody>
+        </table>
       </div>
     </div>
 
-    <!-- 新聞紀錄彈窗 -->
-    <div id="news-modal" class="modal-backdrop">
-      <div class="modal-box">
-        <div class="modal-header">
-          <div style="font-size:15px;font-weight:bold;color:#f8fafc;">📰 市場消息面與事件紀錄流</div>
-          <button id="btn-news-close" class="btn-top">✕ 關閉</button>
-        </div>
-        <div id="news-list" class="modal-body"></div>
-      </div>
-    </div>
-
-    <!-- 個人戰績與歷史損益曲線彈窗 -->
-    <div id="perf-modal" class="modal-backdrop">
-      <div class="modal-box" style="max-width:860px;">
-        <div class="modal-header">
+    <div id="news-modal">
+      <div id="news-box">
+        <div class="flow-header">
           <div>
-            <div style="font-size:15px;font-weight:bold;color:#f8fafc;">🏆 個人交易戰績與歷史損益曲線</div>
-            <div id="perf-subtitle" style="font-size:11.5px;color:#8b98b8;margin-top:2px;"></div>
+            <div style="font-size:17px;font-weight:bold;color:#fff;">📰 市場消息與財報快訊紀錄</div>
+            <div style="font-size:12px;color:#8b98b8;margin-top:3px;">每 15 天公布月營收（永久修正基本面）｜每 30 天央行利率決議｜盤中隨機板塊與突發快訊</div>
           </div>
-          <button id="btn-perf-close" class="btn-top">✕ 關閉</button>
+          <button id="btn-news-close" style="background:#2b3447;color:#e6ebf5;">關閉</button>
         </div>
-        <div class="modal-body">
-          <div id="perf-kpi-grid" class="perf-kpi-grid"></div>
-          <div style="background:#090d16;border:1px solid #1e293b;border-radius:6px;padding:8px;margin-bottom:10px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;font-size:11.5px;">
-              <span style="color:#94a3b8;">📈 每日資產淨損益（白線）vs 累計已實現損益（黃線）</span>
-              <span id="perf-chart-hud" style="font-family:monospace;color:#cbd5e1;"></span>
-            </div>
-            <canvas id="perf-pnl-canvas" width="800" height="175" style="width:100%;height:175px;display:block;"></canvas>
+        <div id="news-list"></div>
+      </div>
+    </div>
+
+    <div id="perf-modal">
+      <div id="perf-box">
+        <div class="flow-header">
+          <div>
+            <div style="font-size:17px;font-weight:bold;color:#fff;">🏆 個人交易績效儀表板（歷史損益與戰績）</div>
+            <div id="perf-subtitle" style="font-size:12px;color:#8b98b8;margin-top:3px;">統計所有已平倉交易之勝率、盈虧比、最大回撤（MDD）與歷史損益曲線</div>
           </div>
-          <table>
+          <button id="btn-perf-close" style="background:#2b3447;color:#e6ebf5;">關閉</button>
+        </div>
+        <div id="perf-kpi-grid" class="perf-kpi-grid"></div>
+        <div class="perf-chart-section">
+          <div class="perf-chart-header">
+            <span style="font-size:12.5px;color:#e6ebf5;font-weight:600;">📈 歷史損益走勢圖（白線：總淨損益含未實現 ｜ 黃線：累計已實現損益）</span>
+            <span id="perf-chart-hud" style="font-size:11.5px;color:#9aa5be;font-family:monospace;">移動游標查看每日明細</span>
+          </div>
+          <canvas id="perf-pnl-canvas" width="700" height="150"></canvas>
+        </div>
+        <div style="margin-top:12px;font-size:12.5px;color:#9aa5be;font-weight:600;">最近已平倉交易明細（最多顯示近 150 筆）：</div>
+        <div class="perf-table-wrap">
+          <table class="flow-table" style="margin-top:0;">
             <thead>
               <tr>
                 <th>標的</th>
-                <th>平倉方向</th>
+                <th>方向</th>
                 <th>數量</th>
                 <th>進場均價</th>
-                <th>出場均價</th>
-                <th>手續費＋稅</th>
+                <th>平倉價格</th>
+                <th>稅費成本</th>
                 <th>單筆淨損益</th>
                 <th>累計已實現</th>
               </tr>
@@ -804,23 +848,25 @@
       </div>
     </div>
 
-    <!-- 過去 150 筆逐筆成交明細彈窗 -->
-    <div id="trades-modal" class="modal-backdrop">
-      <div class="modal-box" style="max-width:680px;">
-        <div class="modal-header">
-          <div id="trades-modal-title" style="font-size:15px;font-weight:bold;color:#f8fafc;">🕒 逐筆成交明細</div>
-          <button id="btn-trades-close" class="btn-top">✕ 關閉</button>
+    <div id="trades-modal">
+      <div id="trades-box">
+        <div class="flow-header">
+          <div>
+            <div id="trades-modal-title" style="font-size:17px;font-weight:bold;color:#fff;">🕒 過去 150 筆逐筆成交明細</div>
+            <div style="font-size:12px;color:#8b98b8;margin-top:3px;">由新到舊排列（點擊任一成交列可快速帶入價格至下單框）</div>
+          </div>
+          <button id="btn-trades-close" style="background:#2b3447;color:#e6ebf5;">關閉</button>
         </div>
-        <div class="modal-body">
-          <table>
+        <div class="trades-table-wrap">
+          <table class="flow-table" style="margin-top:0;">
             <thead>
               <tr>
                 <th>時間</th>
-                <th>買一價</th>
-                <th>賣一價</th>
+                <th>買價</th>
+                <th>賣價</th>
                 <th>成交價</th>
                 <th>內外盤</th>
-                <th>成交量</th>
+                <th>量能</th>
               </tr>
             </thead>
             <tbody id="trades-modal-tbody"></tbody>
@@ -829,6 +875,145 @@
       </div>
     </div>
 
+    <div id="left">
+      <div class="top-meta-bar">
+        <span id="account-bar" style="font-family:monospace;">載入帳戶中...</span>
+        <div class="meta-actions">
+          <span id="clock-bar" style="font-size:12px;color:#9aa5be;font-family:monospace;">Day 1 08:30:00</span>
+          <button id="btn-open-perf" class="btn-perf" title="查看個人交易勝率、歷史損益曲線與最大回撤">🏆 戰績</button>
+          <button id="btn-open-flow" class="btn-flow" title="查看當日即時／盤後籌碼買賣超">📊 籌碼</button>
+          <div id="speed-group" class="speed-group" title="切換模擬推進倍速（1x=現實1:1｜30x=標準速度）">
+            <button class="btn-speed" data-speed="1">1x</button>
+            <button class="btn-speed" data-speed="10">10x</button>
+            <button class="btn-speed active" data-speed="30">30x</button>
+            <button class="btn-speed" data-speed="100">100x</button>
+            <button class="btn-speed" data-speed="300">300x</button>
+          </div>
+          <span id="actual-speed-label"></span>
+          <button id="btn-reset" style="background:#2b3447;color:#cbd5e1;padding:4px 8px;font-size:12px;">重開</button>
+        </div>
+      </div>
+
+      <div class="quote-header">
+        <div class="qh-left">
+          <div class="qh-name-row" title="點擊切換指數期貨、股票標的或綜合指數">
+            <select id="symbol-select"></select>
+            <span class="qh-caret">▼</span>
+          </div>
+          <div class="qh-code-row">
+            <span id="qh-badge" class="market-badge">市</span>
+            <span id="qh-code">1001</span>
+          </div>
+        </div>
+
+        <div class="qh-center">
+          <div id="qh-price" class="c-flat">100.00</div>
+          <div id="qh-sub">昨收 100.00 ｜ 漲停 110.00 / 跌停 90.00</div>
+        </div>
+
+        <div class="qh-right">
+          <div id="qh-change" class="c-flat">— 0.00</div>
+          <div id="qh-pct" class="c-flat">(0.00%)</div>
+        </div>
+      </div>
+
+      <div class="pos-strip">
+        <span id="position-bar" style="color:#ffd54f;font-family:monospace;">空手</span>
+        <div id="leverage-wrap" style="display:flex;align-items:center;gap:8px;">
+          <span style="color:#8b98b8;">融資槓桿：</span>
+          <select id="leverage-select">
+            <option value="1">1x</option>
+            <option value="2" selected>2x</option>
+            <option value="5">5x</option>
+            <option value="10">10x</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="news-ticker" class="news-ticker-bar" title="點擊查看完整市場消息與財報歷史紀錄">
+        <div style="display:flex;align-items:center;gap:8px;overflow:hidden;">
+          <span id="news-ticker-badge" class="news-badge" style="background:#25334d;color:#ffd54f;">快訊</span>
+          <span id="news-ticker-text" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#e6ebf5;">
+            市場平穩運行中（每 15 天公布月營收、每 30 天公布央行利率決議）
+          </span>
+        </div>
+        <span style="color:#4dabf7;font-size:11.5px;white-space:nowrap;">全部消息 ▸</span>
+      </div>
+
+      <div class="tf-bar">
+        <div class="tf-group" id="tf-group">
+          <button class="btn-tf active" data-tf="INTRADAY">分時</button>
+          <button class="btn-tf" data-tf="1m">1分K</button>
+          <button class="btn-tf" data-tf="5m">5分K</button>
+          <button class="btn-tf" data-tf="1D">日K</button>
+          <button class="btn-tf" data-tf="1M">月K</button>
+        </div>
+        <span id="tf-info" style="font-size:11.5px;color:#7c88a6;">試撮 60s → 盤中 600s (09:00~13:00) → 收盤試撮 60s → 休息 60s</span>
+      </div>
+
+      <canvas id="chart" width="800" height="390"></canvas>
+
+      <div class="panel">
+        <div style="font-size:12.5px;color:#8b98b8;">未成交委託（點擊刪單）：</div>
+        <div id="open-orders" style="margin-top:4px;font-size:13px;">無</div>
+      </div>
+    </div>
+
+    <div id="right">
+      <div class="panel">
+        <div id="ob-title" style="margin-bottom:4px;font-size:13px;color:#9aa5be;font-weight:600;display:flex;justify-content:space-between;">
+          <span>最佳五檔</span>
+          <span style="font-size:11px;color:#6c7a9c;font-weight:normal;">點擊價位快速帶入</span>
+        </div>
+        <div id="asks"></div>
+        <hr style="border-color:#232b3e;margin:6px 0;" />
+        <div id="last-price" title="點擊帶入最新成交價">100.00</div>
+        <hr style="border-color:#232b3e;margin:6px 0;" />
+        <div id="bids"></div>
+      </div>
+      <div class="panel">
+        <div style="margin-bottom:4px;font-size:13px;color:#9aa5be;font-weight:600;display:flex;justify-content:space-between;align-items:center;">
+          <span>即時成交（近 5 筆）</span>
+          <span id="btn-open-trades" class="tape-more-link" title="點擊查看過去 150 筆逐筆成交明細">全部 150 筆 ▸</span>
+        </div>
+        <div class="tape-header">
+          <span>時間</span>
+          <span>買價</span>
+          <span>賣價</span>
+          <span>成交</span>
+          <span>量能</span>
+        </div>
+        <div id="trade-tape"></div>
+      </div>
+      <div class="panel" id="order-panel">
+        <div style="font-size:13px;color:#9aa5be;font-weight:600;">委託下單</div>
+        <div style="margin:8px 0;display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px;">
+          類型：
+          <select id="order-type">
+            <option value="LIMIT">限價 (LIMIT)</option>
+            <option value="ICEBERG">冰山 (ICEBERG)</option>
+            <option value="STOP">觸價 (STOP)</option>
+          </select>
+          <label style="font-size:12px;color:#9aa5be;"><input id="post-only" type="checkbox" /> PostOnly</label>
+        </div>
+        <div style="margin:8px 0;font-size:13px;">
+          價格：<input id="order-price" type="number" step="0.1" value="100" />
+          <span id="qty-unit-label">張數：</span><input id="order-qty" type="number" min="1" max="499" value="1" />
+        </div>
+        <div id="futures-margin-preview"></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn-buy" id="btn-buy">條件買進</button>
+          <button class="btn-sell" id="btn-sell">條件賣出</button>
+          <button class="btn-buy" id="btn-mkt-buy">市價買</button>
+          <button class="btn-sell" id="btn-mkt-sell">市價賣</button>
+        </div>
+        <div style="display:flex;gap:6px;margin-top:6px;">
+          <button class="btn-flat-all" id="btn-close-all" title="撤銷該標的掛單並以市價全數平倉">⚡ 一鍵全平</button>
+          <button class="btn-reverse" id="btn-reverse" title="市價平掉目前部位並同時建立等量反向部位">🔄 一鍵反手</button>
+        </div>
+        <div id="msg"></div>
+      </div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
