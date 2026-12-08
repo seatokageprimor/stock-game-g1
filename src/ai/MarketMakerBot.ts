@@ -713,7 +713,7 @@ export class MarketMakerBot {
     let cappedQty = Math.max(1, Math.round(totalQty));
 
     // 漲跌幅 ≥9.5%／貼漲跌停：掛單也一律改市價（老大 12-09 定）。
-    if (this.isLimitMove(symbol)) {
+    if (this.useMarketOrder(symbol, side, accountId)) {
       await this.placeMarketOrder(accountId, symbol, side, cappedQty, traderTier);
       return;
     }
@@ -843,13 +843,27 @@ export class MarketMakerBot {
     return bots.find((b) => b.id !== excludeAccountId && b.strategy === 'PROP_DEALER') ?? bots[0];
   }
 
-  /** 漲跌幅 ≥9.3% 或已貼漲跌停：所有 AI 的買賣都改送市價單（老大 12-09 定）。 */
+  /** 漲跌幅 ≥9.3% 或已貼漲跌停。 */
   private isLimitMove(symbol: string): boolean {
     const ob = this.market.getOrderBook(symbol);
     if (ob.lastPrice >= ob.limitUp || ob.lastPrice <= ob.limitDown) return true;
     const ref = this.market.getRefPrice(symbol);
     if (ref <= 0) return false;
     return Math.abs((ob.lastPrice - ref) / ref) >= 0.093;
+  }
+
+  /**
+   * 這一筆要不要改送市價。主力大戶 A/B 的買單多一道門檻（老大 12-09 定）：
+   * 只有該股重大利多（新聞 sentimentScore ≥ 0.7）才准用市價掃上去鎖漲停，
+   * 沒利多就退回限價排隊。其它 AI、對沖基金、賣單照舊 9.3% 規則。
+   */
+  private useMarketOrder(symbol: string, side: 'BUY' | 'SELL', accountId: string): boolean {
+    if (!this.isLimitMove(symbol)) return false;
+    if (side === 'BUY' && (accountId === 'whale_1' || accountId === 'whale_2')) {
+      const v = this.market.getStockValuation(symbol);
+      if (!v || v.news.sentimentScore < 0.7) return false;
+    }
+    return true;
   }
 
   /**
@@ -903,7 +917,7 @@ export class MarketMakerBot {
   ): Promise<void> {
     if (quantity <= 0) return;
 
-    if (this.isLimitMove(symbol)) {
+    if (this.useMarketOrder(symbol, side, accountId)) {
       await this.placeMarketOrder(accountId, symbol, side, quantity, traderTier);
       return;
     }
