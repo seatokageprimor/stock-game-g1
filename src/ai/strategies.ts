@@ -16,7 +16,9 @@ export type DiagReason =
   | 'SKIP_CAP_TIER'
   | 'SKIP_LEVEL_GATE'
   | 'PLACED_PASSIVE'
-  | 'PLACED_TAKE';
+  | 'PLACED_TAKE'
+  | 'HARD_STOP_ALL'
+  | 'HARD_STOP_HALF';
 
 export interface WhaleState {
   accountId: string;
@@ -28,6 +30,8 @@ export interface WhaleState {
   standDownToday?: boolean;
   standDownPrice?: number;
   overnightDumpTarget?: number;
+  /** 硬停損減半後留下的部位張數（絕對值）；部位歸零或重新加碼才會再觸發。 */
+  hardStopHalfQty?: number;
 }
 
 export interface StrategyContext {
@@ -326,6 +330,29 @@ async function ctaTake(
   }
 }
 
+/**
+ * 硬停損出場：吃到對手盤、每筆最多 499 張（台股一張 1000 股），
+ * 一輪最多 8 筆；砍不完下一個 tick 會再進來。
+ */
+async function hardFlatten(
+  ctx: StrategyContext,
+  bot: BotProfile,
+  symbol: string,
+  qty: number
+): Promise<void> {
+  const closeSide = qty > 0 ? 'SELL' : 'BUY';
+  let left = Math.abs(qty);
+  for (let i = 0; i < 8 && left > 0; i++) {
+    const ob = ctx.market.getOrderBook(symbol);
+    const opp = closeSide === 'SELL' ? ob.bids[0] : ob.asks[0];
+    if (!opp || opp.visibleQuantity <= 0) break;
+    const chunk = Math.min(499, left, opp.visibleQuantity);
+    if (chunk <= 0) break;
+    await ctx.safeTakeOrder(bot.id, symbol, closeSide, opp.price, chunk, bot.traderTier);
+    left -= chunk;
+  }
+}
+
 export async function executeCtaTrendFundStrategy(
   ctx: StrategyContext,
   bot: BotProfile,
@@ -377,8 +404,8 @@ export async function executeCtaTrendFundStrategy(
   const volDampener = 1 / (1 + Math.abs(changePct) * 26 + Math.max(0, sentiment.fearIndex - 45) * 0.055);
 
   const maxCtaPos = isFutures
-    ? Math.max(120, Math.round(650 * bot.aggression * volDampener))
-    : Math.max(80, Math.min(12_000, Math.round(floatLots * 0.03 * scale * volDampener)));
+    ? Math.max(120, Math.round(1_000 * bot.aggression * volDampener))
+    : Math.max(80, Math.min(20_000, Math.round(floatLots * 0.055 * scale * volDampener)));
 
   const trendScore =
     changePct * 14 +
@@ -386,14 +413,14 @@ export async function executeCtaTrendFundStrategy(
     newsBias * 0.65 +
     (40 - sentiment.fearIndex) / 110;
 
-  const entryThreshold = bot.id === 'cta_trend_fast' ? 0.72 : 0.88;
+  const entryThreshold = bot.id === 'cta_trend_fast' ? 0.55 : 0.68;
   const tickBudget = calcTickVolumeBudget(symbol, floatLots, isFutures, newsBias, changePct, sentiment.fearIndex);
   const shotQty = Math.min(
     1_996,
-    Math.max(1, Math.round(tickBudget * (isFutures ? 0.85 : 0.9) * scale * volDampener * (0.5 + rng.next() * 0.6)))
+    Math.max(1, Math.round(tickBudget * (isFutures ? 1.0 : 1.15) * scale * volDampener * (0.5 + rng.next() * 0.6)))
   );
 
-  const stopLossHit = qty !== 0 && pnlPct < -0.025;
+  const stopLossHit = qty !== 0 && pnlPct < -0.045;
   const longReversed = qty > 0 && trendScore < -0.20;
   const shortReversed = qty < 0 && trendScore > 0.20;
   const shortCoverOnCrash = qty < 0 && (changePct < -0.042 || sentiment.fearIndex > 68);
@@ -427,8 +454,8 @@ export async function executeCtaTrendFundStrategy(
     return;
   }
 
-  if (!auctionMode && trendScore > entryThreshold && qty < maxCtaPos && changePct < 0.065 && acc.buyingPower > 80_000_000) {
-    const takeProb = bot.id === 'cta_trend_fast' ? 0.35 : 0.28;
+  if (!auctionMode && trendScore > entryThreshold && qty < maxCtaPos && changePct < 0.09 && acc.buyingPower > 80_000_000) {
+    const takeProb = bot.id === 'cta_trend_fast' ? 0.50 : 0.40;
     if (rng.next() < takeProb && ob.asks[0] && ob.asks[0].price < ob.limitUp) {
       await ctaTake(ctx, bot, symbol, 'BUY', Math.min(shotQty, maxCtaPos - qty));
     } else {
@@ -444,7 +471,7 @@ export async function executeCtaTrendFundStrategy(
     !auctionMode &&
     trendScore < -entryThreshold &&
     qty > -maxCtaPos &&
-    changePct > -0.040 &&
+    changePct > -0.070 &&
     sentiment.fearIndex <= 66 &&
     acc.buyingPower > 80_000_000
   ) {
@@ -1027,6 +1054,29 @@ export async function executeMomentumWhaleStrategy(
   const avg = pos?.averageEntryPrice ?? ob.lastPrice;
   const profitPct = qty !== 0 ? ((ob.lastPrice - avg) / avg) * Math.sign(qty) : 0;
   const changePct = refPrice > 0 ? (ob.lastPrice - refPrice) / refPrice : 0;
+
+  // 硬停損（老大 12-08 定）：-15% 全清、-8% 減半。
+  // 不看 phase、不看冷卻，觸價就砍；減半只做一次，部位歸零或重新加碼才會再觸發。
+  if (qty === 0) {
+    w.hardStopHalfQty = 0;
+  } else if (profitPct <= -0.15) {
+    ctx.recordDiag(symbol, bot.id, 'HARD_STOP_ALL');
+    await hardFlatten(ctx, bot, symbol, qty);
+    w.hardStopHalfQty = 0;
+    w.phase = 'COOLDOWN';
+    w.ticksLeft = 50;
+    return;
+  } else if (profitPct <= -0.08) {
+    const absQty = Math.abs(qty);
+    const alreadyHalf = w.hardStopHalfQty ?? 0;
+    if (absQty >= 2 && absQty > alreadyHalf) {
+      const cutQty = Math.floor(absQty / 2);
+      ctx.recordDiag(symbol, bot.id, 'HARD_STOP_HALF');
+      await hardFlatten(ctx, bot, symbol, qty > 0 ? cutQty : -cutQty);
+      w.hardStopHalfQty = absQty - cutQty;
+    }
+    return;
+  }
 
   let breakoutChasing = false;
   if (!isFutures) {
