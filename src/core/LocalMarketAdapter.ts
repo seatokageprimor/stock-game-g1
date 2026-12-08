@@ -663,7 +663,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       headline: event.headline,
       sentimentScore: Math.round(clampedScore * 100) / 100,
       valuationMultiplier: Math.round((1 + clampedImpact) * 10000) / 10000,
-      momentumBias: Math.round(bias * 100) / 100,
+      momentumBias: Math.round(bias * 0.7 * 100) / 100,
       decayPerDay: clampVal(event.decayPerDay ?? 0.35, 0.05, 1),
       updatedAtDay: day,
     };

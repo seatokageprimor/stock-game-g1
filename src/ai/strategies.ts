@@ -19,7 +19,8 @@ export type DiagReason =
   | 'PLACED_TAKE'
   | 'HARD_STOP_ALL'
   | 'HARD_STOP_HALF'
-  | 'SKIP_SYMBOL_COOLDOWN';
+  | 'SKIP_SYMBOL_COOLDOWN'
+  | 'NEWS_DAY_SWEEP';
 
 export interface WhaleState {
   accountId: string;
@@ -94,7 +95,7 @@ export function calcTickVolumeBudget(
 
   if (isFutures) {
     const volBoost = 1 + Math.abs(changePct) * 16;
-    return Math.max(10, Math.round(18 * volBoost * fearBoost));
+    return Math.max(10, Math.round(18 * volBoost * fearBoost * 0.85));
   }
 
   const turnoverRate = TARGET_DAILY_TURNOVER_5X[symbol] ?? 0.03;
@@ -102,7 +103,7 @@ export function calcTickVolumeBudget(
   const basePerTick = targetDailyLots / 1200;
 
   const eventBoost = 1 + Math.abs(newsBias) * 0.9 + Math.min(0.8, Math.abs(changePct) * 10);
-  return Math.max(1, basePerTick * eventBoost * fearBoost);
+  return Math.max(1, basePerTick * eventBoost * fearBoost * 0.85);
 }
 
 export function getSectorMultiplier(market: LocalMarketAdapter, symbol: string, bot: BotProfile): number {
@@ -422,7 +423,7 @@ export async function executeCtaTrendFundStrategy(
   const tickBudget = calcTickVolumeBudget(symbol, floatLots, isFutures, newsBias, changePct, sentiment.fearIndex);
   const shotQty = Math.min(
     1_996,
-    Math.max(1, Math.round(tickBudget * (isFutures ? 1.0 : 1.15) * scale * volDampener * (0.5 + rng.next() * 0.6) * 0.8))
+    Math.max(1, Math.round(tickBudget * (isFutures ? 1.0 : 1.15) * scale * volDampener * (0.5 + rng.next() * 0.6) * 0.68))
   );
 
   const stopLossHit = qty !== 0 && pnlPct < -0.045;
@@ -1161,6 +1162,28 @@ export async function executeMomentumWhaleStrategy(
           ? 0.048
           : Math.max(0.065, 0.11 / Math.sqrt(Math.max(0.5, bot.aggression)));
 
+  // 重大利多／利空當天，主力大戶額外加快掃單；新聞 updatedAtDay 是今天才成立，只能掃當天。
+  const newsState = !isFutures ? market.getStockValuation(symbol)?.news : undefined;
+  if (
+    !isFutures &&
+    bot.group === 'WHALE' &&
+    newsState &&
+    newsState.updatedAtDay === currentDay &&
+    Math.abs(newsState.sentimentScore) >= 0.7 &&
+    Math.abs(changePct) > 0.07 &&
+    acc.buyingPower > 80_000_000
+  ) {
+    const side: 'BUY' | 'SELL' = newsState.sentimentScore > 0 ? 'BUY' : 'SELL';
+    const room = side === 'BUY' ? maxWhalePos - qty : maxWhalePos + qty;
+    if (room > 0) {
+      const extraQty = Math.min(room, Math.max(1, Math.round(tickBudget * 1.5 * scale)));
+      ctx.recordDiag(symbol, bot.id, 'NEWS_DAY_SWEEP');
+      for (let i = 0; i < 2; i++) {
+        await ctx.safeTakeOrder(bot.id, symbol, side, ob.lastPrice, extraQty, bot.traderTier);
+      }
+    }
+  }
+
   w.ticksLeft--;
 
   if (needsDeleverage && qty !== 0) {
@@ -1228,11 +1251,11 @@ export async function executeMomentumWhaleStrategy(
   const burstJitter = 0.45 + rng.next() * 0.8;
   const whaleCannonQty = Math.min(
     499,
-    Math.max(2, Math.round(tickBudget * (isFutures ? 1.2 + rng.next() * 1.2 : 2.2 + rng.next() * 2.0) * scale * firepowerMult * chaseBoost * burstJitter * 0.8))
+    Math.max(2, Math.round(tickBudget * (isFutures ? 1.2 + rng.next() * 1.2 : 2.2 + rng.next() * 2.0) * scale * firepowerMult * chaseBoost * burstJitter * 0.68))
   );
   const whaleWallQty = Math.min(
     499,
-    Math.max(3, Math.round(tickBudget * (isFutures ? 1.1 + rng.next() * 1.0 : 1.6 + rng.next() * 1.4) * scale * firepowerMult * chaseBoost * 0.8))
+    Math.max(3, Math.round(tickBudget * (isFutures ? 1.1 + rng.next() * 1.0 : 1.6 + rng.next() * 1.4) * scale * firepowerMult * chaseBoost * 0.68))
   );
 
   const hasNewsCatalyst = Math.abs(newsBias) > 0.25;
