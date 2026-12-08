@@ -160,6 +160,59 @@ describe('MatchingEngine', () => {
     expect(engine.getOrderBookSnapshot().bids[0].quantity).toBe(7);
   });
 
+  it('試撮集合競價：市價買單超量時成交價收漲停（台股規則）', () => {
+    const engine = new MatchingEngine('2330', 100);
+    engine.setCallAuctionMode(true);
+    engine.submitOrder({ accountId: 'b1', side: 'BUY', type: 'MARKET', quantity: 100_000 });
+    engine.submitOrder({ accountId: 's1', side: 'SELL', type: 'LIMIT', price: 100, quantity: 10_000 });
+
+    expect(engine.simulateCallAuction()).toEqual({ price: 110, volume: 10_000 });
+  });
+
+  it('試撮集合競價：市價賣單超量時成交價收跌停', () => {
+    const engine = new MatchingEngine('2330', 100);
+    engine.setCallAuctionMode(true);
+    engine.submitOrder({ accountId: 's1', side: 'SELL', type: 'MARKET', quantity: 100_000 });
+    engine.submitOrder({ accountId: 'b1', side: 'BUY', type: 'LIMIT', price: 100, quantity: 10_000 });
+
+    expect(engine.simulateCallAuction()).toEqual({ price: 90, volume: 10_000 });
+  });
+
+  it('試撮集合競價：一般限價單仍以可全數滿足的價格撮合', () => {
+    const engine = new MatchingEngine('2330', 100);
+    engine.setCallAuctionMode(true);
+    engine.submitOrder({ accountId: 'b1', side: 'BUY', type: 'LIMIT', price: 101, quantity: 5 });
+    engine.submitOrder({ accountId: 's1', side: 'SELL', type: 'LIMIT', price: 100, quantity: 5 });
+
+    expect(engine.simulateCallAuction()).toEqual({ price: 100, volume: 5 });
+  });
+
+  it('試撮集合競價：無交集時不撮合', () => {
+    const engine = new MatchingEngine('2330', 100);
+    engine.setCallAuctionMode(true);
+    engine.submitOrder({ accountId: 'b1', side: 'BUY', type: 'LIMIT', price: 100, quantity: 5 });
+    engine.submitOrder({ accountId: 's1', side: 'SELL', type: 'LIMIT', price: 105, quantity: 5 });
+
+    expect(engine.simulateCallAuction()).toBeNull();
+  });
+
+  it('試撮成交執行：市價買超以漲停價成交，剩餘市價買單留倉', () => {
+    const engine = new MatchingEngine('2330', 100);
+    engine.setCallAuctionMode(true);
+    engine.submitOrder({ accountId: 'b1', side: 'BUY', type: 'MARKET', quantity: 100_000 });
+    engine.submitOrder({ accountId: 's1', side: 'SELL', type: 'LIMIT', price: 100, quantity: 10_000 });
+
+    const trades = engine.executeCallAuction(1000);
+    expect(trades).toHaveLength(1);
+    expect(trades[0].price).toBe(110);
+    expect(trades[0].quantity).toBe(10_000);
+    expect(engine.getOrderBookSnapshot().lastPrice).toBe(110);
+
+    const open = engine.getOpenOrders('b1');
+    expect(open).toHaveLength(1);
+    expect(open[0].quantity - open[0].filledQuantity).toBe(90_000);
+  });
+
   it('PostOnly 跨盤自動撤單與超過漲停價拒絕', () => {
     const engine = new MatchingEngine('2330', 100);
     expect(() =>
