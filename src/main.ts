@@ -1,6 +1,7 @@
 import { LocalMarketAdapter, type SimulationStepEvent } from './core/LocalMarketAdapter';
 import { TickSystem } from './core/TickSystem';
 import { ChartRenderer } from './ui/ChartRenderer';
+import { resolveQuoteLamp } from './ui/quoteLamp';
 import { MarketMakerBot } from './ai/MarketMakerBot';
 import { SaveManager } from './storage/SaveManager';
 import {
@@ -1240,16 +1241,11 @@ function boot() {
     }
     qhCodeEl.textContent = currentSymbol;
 
-    const hasSimQuote = ob.isSimulated && ob.simulatedPrice !== undefined;
-    const activePrice = hasSimQuote ? ob.simulatedPrice! : ob.lastPrice;
+    const { activePrice, isLimitUp, isLimitDown } = resolveQuoteLamp(ob, isIndex);
     const diff = activePrice - refPrice;
     const pct = refPrice > 0 ? (diff / refPrice) * 100 : 0;
     const isUp = diff > 0.0001;
     const isDown = diff < -0.0001;
-    // 試撮有模擬成交價時也照樣判斷漲跌停燈號；沒成交就不亮（避免拿昨收冒充）
-    const canShowLimit = !ob.isSimulated || hasSimQuote;
-    const isLimitUp = !isIndex && canShowLimit && activePrice >= ob.limitUp;
-    const isLimitDown = !isIndex && canShowLimit && activePrice <= ob.limitDown;
 
     const colorCls = isUp ? 'c-up' : isDown ? 'c-down' : 'c-flat';
     const bgCls = isLimitUp ? 'bg-limit-up' : isLimitDown ? 'bg-limit-down' : '';
