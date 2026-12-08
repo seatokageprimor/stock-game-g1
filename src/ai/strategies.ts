@@ -1139,6 +1139,9 @@ export async function executeMomentumWhaleStrategy(
 
   const tickBudget = calcTickVolumeBudget(symbol, floatLots, isFutures, newsBias, changePct, sentiment.fearIndex);
   const scale = bot.aggression * sectorMult * capWeight;
+  // 老大 12-09 定：主力大戶 A/B 稍微削弱（單量 -12%、主動出手頻率 -10%），一點點就好。
+  const whaleSizeNerf = !isFutures && bot.group === 'WHALE' ? 0.88 : 1.0;
+  const whaleTakeNerf = !isFutures && bot.group === 'WHALE' ? 0.9 : 1.0;
   const maxWhalePos = isFutures
     ? Math.max(250, Math.round(1_200 * scale))
     : Math.max(200, Math.min(45_000, Math.round(floatLots * 0.12 * scale)));
@@ -1176,7 +1179,7 @@ export async function executeMomentumWhaleStrategy(
     const side: 'BUY' | 'SELL' = newsState.sentimentScore > 0 ? 'BUY' : 'SELL';
     const room = side === 'BUY' ? maxWhalePos - qty : maxWhalePos + qty;
     if (room > 0) {
-      const extraQty = Math.min(room, Math.max(1, Math.round(tickBudget * 1.5 * scale)));
+      const extraQty = Math.min(room, Math.max(1, Math.round(tickBudget * 1.5 * scale * whaleSizeNerf)));
       ctx.recordDiag(symbol, bot.id, 'NEWS_DAY_SWEEP');
       for (let i = 0; i < 2; i++) {
         await ctx.safeTakeOrder(bot.id, symbol, side, ob.lastPrice, extraQty, bot.traderTier);
@@ -1251,11 +1254,11 @@ export async function executeMomentumWhaleStrategy(
   const burstJitter = 0.45 + rng.next() * 0.8;
   const whaleCannonQty = Math.min(
     499,
-    Math.max(2, Math.round(tickBudget * (isFutures ? 1.2 + rng.next() * 1.2 : 2.2 + rng.next() * 2.0) * scale * firepowerMult * chaseBoost * burstJitter * 0.68))
+    Math.max(2, Math.round(tickBudget * (isFutures ? 1.2 + rng.next() * 1.2 : 2.2 + rng.next() * 2.0) * scale * whaleSizeNerf * firepowerMult * chaseBoost * burstJitter * 0.68))
   );
   const whaleWallQty = Math.min(
     499,
-    Math.max(3, Math.round(tickBudget * (isFutures ? 1.1 + rng.next() * 1.0 : 1.6 + rng.next() * 1.4) * scale * firepowerMult * chaseBoost * 0.68))
+    Math.max(3, Math.round(tickBudget * (isFutures ? 1.1 + rng.next() * 1.0 : 1.6 + rng.next() * 1.4) * scale * whaleSizeNerf * firepowerMult * chaseBoost * 0.68))
   );
 
   const hasNewsCatalyst = Math.abs(newsBias) > 0.25;
@@ -1270,7 +1273,7 @@ export async function executeMomentumWhaleStrategy(
     if (isBuy && blockBuyOrder) {
       return;
     }
-    const accTakeProb = isForeignHf ? (hasNewsCatalyst ? 0.18 : 0.10) : 0.08;
+    const accTakeProb = (isForeignHf ? (hasNewsCatalyst ? 0.18 : 0.10) : 0.08) * whaleTakeNerf;
     if (rng.next() >= accTakeProb) {
       const p = isBuy ? bidAnchor : askAnchor;
       if (TickSystem.isValidPrice(p, ob.limitUp, ob.limitDown, isFutures) && Math.abs(qty) < maxWhalePos) {
@@ -1290,19 +1293,20 @@ export async function executeMomentumWhaleStrategy(
       }
     }
   } else if (w.phase === 'PUMP' && qty < maxWhalePos) {
-    const activeTakeProb = breakoutChasing
-      ? 0.35
-      : isForeignHf
-        ? hasNewsCatalyst
-          ? 0.28
-          : changePct > 0.055
-            ? 0.11
-            : 0.16
-        : capTier === 'LARGE'
-          ? 0.08
-          : changePct > 0.045
-            ? 0.14
-            : 0.20;
+    const activeTakeProb =
+      (breakoutChasing
+        ? 0.35
+        : isForeignHf
+          ? hasNewsCatalyst
+            ? 0.28
+            : changePct > 0.055
+              ? 0.11
+              : 0.16
+          : capTier === 'LARGE'
+            ? 0.08
+            : changePct > 0.045
+              ? 0.14
+              : 0.20) * whaleTakeNerf;
     if (rng.next() < activeTakeProb) {
       const bestAsk = ob.asks[0];
       if (bestAsk) {
@@ -1316,17 +1320,18 @@ export async function executeMomentumWhaleStrategy(
       await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidAnchor, Math.round(whaleWallQty * 1.25), false, whaleWallQty, bot.traderTier);
     }
   } else if (w.phase === 'DUMP' && qty > -maxWhalePos) {
-    const activeTakeProb = isForeignHf
-      ? hasNewsCatalyst
-        ? 0.28
-        : changePct < -0.055
-          ? 0.11
-          : 0.16
-      : capTier === 'LARGE'
-        ? 0.08
-        : changePct < -0.045
-          ? 0.14
-          : 0.20;
+    const activeTakeProb =
+      (isForeignHf
+        ? hasNewsCatalyst
+          ? 0.28
+          : changePct < -0.055
+            ? 0.11
+            : 0.16
+        : capTier === 'LARGE'
+          ? 0.08
+          : changePct < -0.045
+            ? 0.14
+            : 0.20) * whaleTakeNerf;
     if (rng.next() < activeTakeProb) {
       const bestBid = ob.bids[0];
       if (!bestBid && !isFutures && ob.lastPrice <= ob.limitDown) {
