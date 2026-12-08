@@ -433,8 +433,13 @@ export class MarketMakerBot {
     const valueBots = bots.filter((b) => b.strategy === 'VALUE_INSTITUTION' && !isFutures);
     const instMax = this.market.getInstMaxLots(symbol);
     const shift = fairValue * (newsBias * 0.015 + regimeBias * 0.01);
+    // 收盤試撮更貼最後成交價（老大 12-08 定）：0.85 / 0.15，減少收盤被合理價拉走的滑動。
+    const anchorWeight = !isFutures && session === 'PRE_CLOSE' ? 0.85 : 0.7;
     const auctionAnchor = TickSystem.snapPrice(
-      Math.max(ob.limitDown, Math.min(ob.limitUp, anchor * 0.7 + (fairValue + shift) * 0.3)),
+      Math.max(
+        ob.limitDown,
+        Math.min(ob.limitUp, anchor * anchorWeight + (fairValue + shift) * (1 - anchorWeight))
+      ),
       isFutures
     );
     const tierBaseQty = isFutures
