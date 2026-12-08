@@ -412,6 +412,23 @@ export class MarketMakerBot {
       }
     }
 
+    // 集合競價（開盤／收盤試撮）也讓 CTA 能停損、減碼：auctionMode 只准出不准進。
+    for (const ctaBot of bots) {
+      if (ctaBot.strategy !== 'CTA_TREND_FUND') continue;
+      const pts = this.market.getIntradayPoints(symbol);
+      const auctionVwap = pts.length > 0 ? pts[pts.length - 1].vwap : refPrice;
+      await executeCtaTrendFundStrategy(
+        this.strategyCtx,
+        ctaBot,
+        symbol,
+        refPrice,
+        auctionVwap,
+        newsBias,
+        floatLots,
+        true
+      );
+    }
+
     const capTier = this.market.getStockCapTier(symbol);
     const valueBots = bots.filter((b) => b.strategy === 'VALUE_INSTITUTION' && !isFutures);
     const instMax = this.market.getInstMaxLots(symbol);

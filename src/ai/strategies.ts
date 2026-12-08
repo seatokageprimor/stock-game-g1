@@ -306,6 +306,26 @@ export async function executeActiveEtfFundStrategy(
   }
 }
 
+/** CTA 用：台股單筆上限 499 張不能動，所以一次動作拆成最多 4 筆（合計 1,996 張）。 */
+async function ctaTake(
+  ctx: StrategyContext,
+  bot: BotProfile,
+  symbol: string,
+  side: 'BUY' | 'SELL',
+  maxQty: number
+): Promise<void> {
+  let remaining = Math.max(0, Math.floor(maxQty));
+  for (let i = 0; i < 4 && remaining > 0; i++) {
+    const ob = ctx.market.getOrderBook(symbol);
+    const opp = side === 'BUY' ? ob.asks[0] : ob.bids[0];
+    if (!opp || opp.visibleQuantity <= 0) break;
+    const chunk = Math.min(499, remaining, opp.visibleQuantity);
+    if (chunk <= 0) break;
+    await ctx.safeTakeOrder(bot.id, symbol, side, opp.price, chunk, bot.traderTier);
+    remaining -= chunk;
+  }
+}
+
 export async function executeCtaTrendFundStrategy(
   ctx: StrategyContext,
   bot: BotProfile,
@@ -313,7 +333,8 @@ export async function executeCtaTrendFundStrategy(
   refPrice: number,
   vwap: number,
   newsBias: number,
-  floatLots: number
+  floatLots: number,
+  auctionMode = false
 ): Promise<void> {
   const { market, rng } = ctx;
   const isFutures = market.isFuturesSymbol(symbol);
@@ -368,7 +389,7 @@ export async function executeCtaTrendFundStrategy(
   const entryThreshold = bot.id === 'cta_trend_fast' ? 0.72 : 0.88;
   const tickBudget = calcTickVolumeBudget(symbol, floatLots, isFutures, newsBias, changePct, sentiment.fearIndex);
   const shotQty = Math.min(
-    499,
+    1_996,
     Math.max(1, Math.round(tickBudget * (isFutures ? 0.85 : 0.9) * scale * volDampener * (0.5 + rng.next() * 0.6)))
   );
 
@@ -379,20 +400,37 @@ export async function executeCtaTrendFundStrategy(
   const trimOverLimit = Math.abs(qty) > maxCtaPos;
 
   if (stopLossHit || longReversed || shortReversed || shortCoverOnCrash || trimOverLimit) {
+    // 觸價就砍，不再擲 30% 骰子；最多 4 筆 × 499 張，盤中急殺才追得上。
     const closeSide = qty > 0 ? 'SELL' : 'BUY';
-    const bestOpp = closeSide === 'BUY' ? ob.asks[0] : ob.bids[0];
-    if (bestOpp && rng.next() < 0.30) {
-      const closeQty = Math.min(499, Math.abs(qty), bestOpp.visibleQuantity, Math.max(2, Math.round(shotQty * 1.25)));
-      await ctx.safeTakeOrder(bot.id, symbol, closeSide, bestOpp.price, closeQty, bot.traderTier);
+    if (auctionMode) {
+      // 集合競價沒有對手盤可吃，改用市價單（MOC）參與清算；一次最多砍 998 張，避免把收盤價砸爛。
+      let left = Math.min(Math.abs(qty), 998);
+      while (left > 0) {
+        const chunk = Math.min(499, left);
+        try {
+          await ctx.market.placeOrder({
+            accountId: bot.id,
+            symbol,
+            side: closeSide,
+            type: 'MARKET',
+            quantity: chunk,
+            traderTier: bot.traderTier,
+          });
+        } catch {
+          break;
+        }
+        left -= chunk;
+      }
+    } else {
+      await ctaTake(ctx, bot, symbol, closeSide, Math.min(Math.abs(qty), 1_996));
     }
     return;
   }
 
-  if (trendScore > entryThreshold && qty < maxCtaPos && changePct < 0.065 && acc.buyingPower > 80_000_000) {
-    const takeProb = bot.id === 'cta_trend_fast' ? 0.14 : 0.10;
+  if (!auctionMode && trendScore > entryThreshold && qty < maxCtaPos && changePct < 0.065 && acc.buyingPower > 80_000_000) {
+    const takeProb = bot.id === 'cta_trend_fast' ? 0.35 : 0.28;
     if (rng.next() < takeProb && ob.asks[0] && ob.asks[0].price < ob.limitUp) {
-      const execQty = Math.min(ob.asks[0].visibleQuantity, shotQty, maxCtaPos - qty);
-      await ctx.safeTakeOrder(bot.id, symbol, 'BUY', ob.asks[0].price, execQty, bot.traderTier);
+      await ctaTake(ctx, bot, symbol, 'BUY', Math.min(shotQty, maxCtaPos - qty));
     } else {
       const bidP = TickSystem.stepDown(ob.lastPrice, isFutures);
       if (TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, isFutures)) {
@@ -403,16 +441,16 @@ export async function executeCtaTrendFundStrategy(
   }
 
   if (
+    !auctionMode &&
     trendScore < -entryThreshold &&
     qty > -maxCtaPos &&
     changePct > -0.040 &&
     sentiment.fearIndex <= 66 &&
     acc.buyingPower > 80_000_000
   ) {
-    const takeProb = bot.id === 'cta_trend_fast' ? 0.12 : 0.08;
+    const takeProb = bot.id === 'cta_trend_fast' ? 0.30 : 0.22;
     if (rng.next() < takeProb && ob.bids[0] && ob.bids[0].price > ob.limitDown) {
-      const execQty = Math.min(ob.bids[0].visibleQuantity, shotQty, maxCtaPos + qty);
-      await ctx.safeTakeOrder(bot.id, symbol, 'SELL', ob.bids[0].price, execQty, bot.traderTier);
+      await ctaTake(ctx, bot, symbol, 'SELL', Math.min(shotQty, maxCtaPos + qty));
     } else {
       const askP = TickSystem.stepUp(ob.lastPrice, isFutures);
       if (TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, isFutures)) {

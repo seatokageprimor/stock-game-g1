@@ -78,6 +78,8 @@ interface SymbolContext {
   mmParams: MarketMakerParams;
   fundamental: FundamentalState;
   news: NewsSentimentState;
+  /** 最近兩次財報（月營收／季報）的驚喜度，季報方向會參考它。 */
+  reportSurprises?: number[];
   isFutures?: boolean;
 }
 
@@ -1110,6 +1112,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
           ctx.fundamental.eps = Math.max(0.1, Math.round(ctx.fundamental.eps * permFactor * 100) / 100);
         }
         ctx.fundamental.intrinsicValue = this.calcIntrinsicValue(ctx.fundamental);
+        ctx.reportSurprises = [...(ctx.reportSurprises ?? []), surprisePct].slice(-2);
 
         let effectiveSurprise = surprisePct;
         let exhaustedNote = '';
@@ -1143,6 +1146,57 @@ export class LocalMarketAdapter implements IMarketAdapter {
       const summaryHeadline = `【財報日總覽】Day ${newDay} 全市場月營收公布（${beatCount} 家超預期 / ${missCount} 家低於預期）${highlights.length ? '｜焦點：' + highlights.join('、') : ''}`;
       this.pushNewsFeed('EARNINGS', '全市場財報', summaryHeadline, (beatCount - missCount) / 6, '08:30:00');
       alerts.push(summaryHeadline);
+    }
+
+    if (newDay > 1 && newDay % 35 === 0) {
+      let qBeat = 0;
+      let qMiss = 0;
+      const qHighlights: string[] = [];
+
+      for (const [symbol, ctx] of this.symbols.entries()) {
+        if (ctx.isFutures) continue;
+        const history = ctx.reportSurprises ?? [];
+        const pastAvg = history.length > 0 ? history.reduce((sum, v) => sum + v, 0) / history.length : 0;
+        // 前面兩次財報開得越好，這次偏多的機率越高（10%～90%）。
+        const upProb = clampVal(0.5 + pastAvg * 6, 0.1, 0.9);
+        const up = this.rng.next() < upProb;
+        // 季報幅度 5%～20%，越大機率越低（u^3：>15% 約 13%、>18% 約 5%）。
+        const magnitude = 0.05 + 0.15 * Math.pow(this.rng.next(), 3);
+        const signedPct = up ? magnitude : -magnitude;
+        const permFactor = 1 + signedPct;
+
+        if (ctx.fundamental.model === 'PB') {
+          ctx.fundamental.bvps = Math.max(1, Math.round(ctx.fundamental.bvps * permFactor * 100) / 100);
+        } else {
+          ctx.fundamental.eps = Math.max(0.1, Math.round(ctx.fundamental.eps * permFactor * 100) / 100);
+        }
+        ctx.fundamental.intrinsicValue = this.calcIntrinsicValue(ctx.fundamental);
+        ctx.reportSurprises = [...history, signedPct].slice(-2);
+
+        const sentiment = clampVal(signedPct * 4.2, -1, 1);
+        const impactPct = clampVal(signedPct * 0.9, -0.25, 0.25);
+        const metric = ctx.fundamental.model === 'PB' ? '每股淨值' : '單季 EPS';
+        const pctDisplay = `${up ? '+' : '-'}${(magnitude * 100).toFixed(1)}%`;
+        const headline = `【Day ${newDay} 季報】${symbol} ${ctx.name} ${metric} ${pctDisplay}（${up ? '優於' : '低於'}市場預期）`;
+
+        this.applyNewsEvent(symbol, {
+          headline,
+          sentimentScore: sentiment,
+          valuationImpactPct: impactPct,
+          decayPerDay: 0.32,
+        });
+        this.pushNewsFeed('EARNINGS', `${symbol} ${ctx.name}`, headline, sentiment, '08:30:00');
+
+        if (up) qBeat++;
+        else qMiss++;
+        if (magnitude >= 0.12) {
+          qHighlights.push(`${symbol}${up ? '▲' : '▼'}${Math.round(magnitude * 100)}%`);
+        }
+      }
+
+      const qSummary = `【財報日總覽】Day ${newDay} 全市場季報公布（${qBeat} 家優於預期 / ${qMiss} 家低於預期）${qHighlights.length ? '｜焦點：' + qHighlights.join('、') : ''}`;
+      this.pushNewsFeed('EARNINGS', '全市場財報', qSummary, (qBeat - qMiss) / 6, '08:30:00');
+      alerts.push(qSummary);
     }
 
     if (newDay > 1 && newDay % 30 === 0) {
