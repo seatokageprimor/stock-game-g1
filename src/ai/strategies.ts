@@ -1261,7 +1261,8 @@ export async function executeMomentumWhaleStrategy(
   const hasNewsCatalyst = Math.abs(newsBias) > 0.25;
   const bidAnchor = TickSystem.stepDown(ob.lastPrice, isFutures);
   const askAnchor = TickSystem.stepUp(ob.lastPrice, isFutures);
-  const blockBuyOrder = !isFutures && Boolean(w.standDownToday) && !breakoutChasing;
+  // 追價不設上限（老大 12-09 定）：主力／對沖想追就追，5.8% 停手不再擋買。
+  const blockBuyOrder = false;
 
   if (w.phase === 'ACCUMULATE') {
     const effectiveBias = w.bias + newsBias + regimeWave * 0.8 + fearDirectionBias * 0.5;
@@ -1288,7 +1289,7 @@ export async function executeMomentumWhaleStrategy(
         );
       }
     }
-  } else if (w.phase === 'PUMP' && qty < maxWhalePos && changePct < 0.088 && !blockBuyOrder) {
+  } else if (w.phase === 'PUMP' && qty < maxWhalePos) {
     const activeTakeProb = breakoutChasing
       ? 0.35
       : isForeignHf
@@ -1307,11 +1308,14 @@ export async function executeMomentumWhaleStrategy(
       if (bestAsk) {
         const execQty = Math.min(bestAsk.visibleQuantity, whaleCannonQty);
         await ctx.safeTakeOrder(bot.id, symbol, 'BUY', bestAsk.price, execQty, bot.traderTier);
+      } else if (!isFutures && ob.lastPrice >= ob.limitUp) {
+        // 漲停鎖死沒賣單：想買就直接送市價，排在漲停價（不是被動掛單）。
+        await ctx.safeTakeOrder(bot.id, symbol, 'BUY', ob.lastPrice, whaleCannonQty, bot.traderTier);
       }
     } else if (TickSystem.isValidPrice(bidAnchor, ob.limitUp, ob.limitDown, isFutures)) {
       await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidAnchor, Math.round(whaleWallQty * 1.25), false, whaleWallQty, bot.traderTier);
     }
-  } else if (w.phase === 'DUMP' && qty > -maxWhalePos && changePct > -0.088) {
+  } else if (w.phase === 'DUMP' && qty > -maxWhalePos) {
     const activeTakeProb = isForeignHf
       ? hasNewsCatalyst
         ? 0.28
@@ -1325,6 +1329,9 @@ export async function executeMomentumWhaleStrategy(
           : 0.20;
     if (rng.next() < activeTakeProb) {
       const bestBid = ob.bids[0];
+      if (!bestBid && !isFutures && ob.lastPrice <= ob.limitDown) {
+        await ctx.safeTakeOrder(bot.id, symbol, 'SELL', ob.lastPrice, whaleCannonQty, bot.traderTier);
+      }
       if (bestBid) {
         const dumpScale = qty > 0 ? 1.25 : 1.0;
         const execQty = Math.min(bestBid.visibleQuantity, Math.round(whaleCannonQty * dumpScale));
