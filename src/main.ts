@@ -141,6 +141,7 @@ declare global {
       account(accountId: string): ConsoleAccountDetail | null;
       ids(): string[];
       help(): void;
+      金融海嘯(): void;
     };
   }
 }
@@ -272,10 +273,18 @@ function installConsoleApi(): void {
         '  G1.groups()        按角色合計（玩家／外資／投信／自營商／主力／散戶）',
         '  G1.account(id)     單一帳戶明細＋逐檔部位（金額單位：元）',
         '  G1.ids()           列出所有帳戶 id',
+        '  G1.金融海嘯()      觸發金融海嘯（估值打折＋恐慌轉空＋主力倒貨）',
         '  G1.market / G1.bot 原始物件（進階除錯）',
       ].join('\n')
     );
   };
+
+  const 金融海嘯 = (): void => {
+    market.triggerFinancialCrisis();
+    bot.panicWhales();
+    console.info('金融海嘯已觸發：估值打折、全市場轉空、主力轉 DUMP');
+  };
+  (window as unknown as { 金融海嘯: () => void }).金融海嘯 = 金融海嘯;
 
   window.G1 = {
     get market() {
@@ -289,6 +298,7 @@ function installConsoleApi(): void {
     account,
     ids,
     help,
+    金融海嘯,
   };
   console.info('G1 除錯指令已就緒：打 G1.help() 看用法');
 }
@@ -1561,8 +1571,10 @@ function boot() {
         const sref = market.getRefPrice(s.symbol);
         const spct = sref > 0 ? ((sob.lastPrice - sref) / sref) * 100 : 0;
         const cls = spct > 0.01 ? 'bid' : spct < -0.01 ? 'ask' : '';
+        const limitCls =
+          sob.lastPrice >= sob.limitUp ? 'comp-limit-up' : sob.lastPrice <= sob.limitDown ? 'comp-limit-down' : '';
         const sign = spct > 0 ? '+' : '';
-        return `<div class="row ${cls}"><span>${s.symbol} ${s.name}</span><span>${sob.lastPrice.toFixed(2)} (${sign}${spct.toFixed(2)}%)</span></div>`;
+        return `<div class="row ${cls} ${limitCls}"><span>${s.symbol} ${s.name}</span><span>${sob.lastPrice.toFixed(2)} (${sign}${spct.toFixed(2)}%)</span></div>`;
       };
       document.getElementById('asks')!.innerHTML = compStocks.slice(0, half).map(renderCompRow).join('');
       document.getElementById('bids')!.innerHTML = compStocks.slice(half).map(renderCompRow).join('');

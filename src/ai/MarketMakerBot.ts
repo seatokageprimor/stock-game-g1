@@ -334,6 +334,21 @@ export class MarketMakerBot {
     return fv;
   }
 
+  /** 金融海嘯：所有主力／對沖基金立刻轉 DUMP（不看 phase、不看冷卻）。 */
+  panicWhales(): void {
+    const bots = this.market.getBotProfiles().filter((b) => b.strategy === 'MOMENTUM_WHALE');
+    for (const { symbol } of this.market.getRegisteredSymbols()) {
+      for (const b of bots) {
+        const w = this.getOrCreateWhaleState(symbol, b);
+        w.phase = 'DUMP';
+        w.ticksLeft = 90;
+        w.bias = -1;
+        w.standDownToday = false;
+        w.standDownPrice = 0;
+      }
+    }
+  }
+
   async tick(): Promise<void> {
     const session = this.market.getGameClock().session;
     if (session === 'CLOSED') return;

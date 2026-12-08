@@ -151,6 +151,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
   private sectorTriggerMinute = -1;
 
   private fearIndex = 40.0;
+  private crisisUntilTradingDay = 0;
   private sentimentPhase = 0.0;
   private sentimentAcc = 0.0;
 
@@ -323,6 +324,24 @@ export class LocalMarketAdapter implements IMarketAdapter {
     this.fearIndex = clampVal(this.fearIndex + delta, 12, 92);
   }
 
+  /** 金融海嘯（console 指令）：估值打折、全市場轉空、恐慌拉滿；主力由 bot 那邊轉 DUMP。 */
+  triggerFinancialCrisis(): void {
+    for (const ctx of this.symbols.values()) {
+      if (ctx.isFutures) continue;
+      ctx.news.valuationMultiplier = Math.max(0.5, Math.round(ctx.news.valuationMultiplier * 85) / 100);
+      ctx.news.momentumBias = -0.9;
+    }
+    this.fearIndex = 92;
+    this.ambientFearOffset = -14;
+    this.crisisUntilTradingDay = this.getGameClock().tradingDay + 2;
+    this.pushNewsFeed(
+      'FLASH',
+      '系統性風險',
+      '【快訊】全球金融市場爆發系統性危機，恐慌賣壓全面湧現',
+      -0.95
+    );
+  }
+
   private updateSentimentOnTick(): void {
     const idxQuote = this.getIndexQuote(INDEX_SYMBOL);
     const dayPct = idxQuote.changePct;
@@ -345,6 +364,10 @@ export class LocalMarketAdapter implements IMarketAdapter {
     }
     const avgNews = count > 0 ? newsSum / count : 0;
     targetFear -= avgNews * 14;
+
+    if (this.getGameClock().tradingDay <= this.crisisUntilTradingDay) {
+      targetFear = Math.max(targetFear, 70);
+    }
 
     targetFear = clampVal(targetFear, 15, 90);
     const speed = targetFear > this.fearIndex ? 0.045 : 0.025;
