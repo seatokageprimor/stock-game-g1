@@ -1240,17 +1240,19 @@ function boot() {
     }
     qhCodeEl.textContent = currentSymbol;
 
-    const activePrice =
-      ob.isSimulated && ob.simulatedPrice !== undefined ? ob.simulatedPrice : ob.lastPrice;
+    const hasSimQuote = ob.isSimulated && ob.simulatedPrice !== undefined;
+    const activePrice = hasSimQuote ? ob.simulatedPrice! : ob.lastPrice;
     const diff = activePrice - refPrice;
     const pct = refPrice > 0 ? (diff / refPrice) * 100 : 0;
     const isUp = diff > 0.0001;
     const isDown = diff < -0.0001;
-    const isLimitUp = !isIndex && activePrice >= ob.limitUp;
-    const isLimitDown = !isIndex && activePrice <= ob.limitDown;
+    // 試撮有模擬成交價時也照樣判斷漲跌停燈號；沒成交就不亮（避免拿昨收冒充）
+    const canShowLimit = !ob.isSimulated || hasSimQuote;
+    const isLimitUp = !isIndex && canShowLimit && activePrice >= ob.limitUp;
+    const isLimitDown = !isIndex && canShowLimit && activePrice <= ob.limitDown;
 
     const colorCls = isUp ? 'c-up' : isDown ? 'c-down' : 'c-flat';
-    const bgCls = !ob.isSimulated ? (isLimitUp ? 'bg-limit-up' : isLimitDown ? 'bg-limit-down' : '') : '';
+    const bgCls = isLimitUp ? 'bg-limit-up' : isLimitDown ? 'bg-limit-down' : '';
 
     qhPriceEl.className = `${colorCls} ${bgCls}`.trim();
     qhPriceEl.textContent = activePrice.toFixed(2);
@@ -1277,8 +1279,8 @@ function boot() {
 
     const lastPriceEl = document.getElementById('last-price')!;
     const openTradesBtn = document.getElementById('btn-open-trades')!;
-    canvas.classList.toggle('limit-up-border', isLimitUp && !ob.isSimulated);
-    canvas.classList.toggle('limit-down-border', isLimitDown && !ob.isSimulated);
+    canvas.classList.toggle('limit-up-border', isLimitUp);
+    canvas.classList.toggle('limit-down-border', isLimitDown);
 
     if (isIndex) {
       orderPanelEl.style.opacity = '0.45';
@@ -1313,8 +1315,10 @@ function boot() {
       openTradesBtn.style.display = 'inline';
 
       if (ob.isSimulated) {
-        lastPriceEl.className = 'sim-lamp';
-        lastPriceEl.textContent = `⏳ 試撮 ${activePrice.toFixed(2)} (量 ${ob.simulatedVolume ?? 0}${bookUnit})`;
+        const simLimitCls = isLimitUp ? 'bg-limit-up' : isLimitDown ? 'bg-limit-down' : '';
+        lastPriceEl.className = `sim-lamp ${simLimitCls}`.trim();
+        const simBadge = isLimitUp ? '🔥 漲停 ' : isLimitDown ? '❄️ 跌停 ' : '';
+        lastPriceEl.textContent = `${simBadge}⏳ 試撮 ${activePrice.toFixed(2)} (量 ${ob.simulatedVolume ?? 0}${bookUnit})`;
       } else {
         const badge = isLimitUp ? '🔥 漲停 ' : isLimitDown ? '❄️ 跌停 ' : '';
         lastPriceEl.className = colorCls;
