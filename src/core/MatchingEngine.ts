@@ -89,49 +89,57 @@ export class MatchingEngine {
       if (o.price !== undefined) candidatePrices.add(o.price);
     }
 
-    let bestPrice = this.lastPrice;
+    // 台股集合競價（證交所營業細則 58-3）：
+    // 1. 滿足最大成交量，且高於決定價格的買單、低於決定價格的賣單須全部成交。
+    // 2. 決定價格的買賣申報至少一方全部滿足。
+    // 3. 多個價位符合時，取最接近當市最近一次成交價者。
+    // 市價單已以漲停／跌停價掛入（submitOrder 的 effectivePrice），
+    // 因此市價買單在低於漲停的價位都算「更積極的買單」，只有漲停價能全部滿足它，
+    // 買氣大量失衡時成交價自然收到漲停（賣方過量時同理收到跌停）。
+    let bestPrice: number | null = null;
     let maxMatchedVol = 0;
-    let minImbalance = Infinity;
     let minDiffFromLast = Infinity;
 
     for (const p of candidatePrices) {
       if (p < this.limitDown || p > this.limitUp) continue;
 
       let cumBid = 0;
+      let strictBid = 0;
       for (const b of this.bids) {
         const rem = b.quantity - b.filledQuantity;
-        if (rem > 0 && (b.type === 'MARKET' || b.price! >= p)) {
-          cumBid += rem;
-        }
+        if (rem <= 0) continue;
+        const px = b.type === 'MARKET' ? this.limitUp : b.price!;
+        if (px >= p) cumBid += rem;
+        if (px > p) strictBid += rem;
       }
 
       let cumAsk = 0;
+      let strictAsk = 0;
       for (const a of this.asks) {
         const rem = a.quantity - a.filledQuantity;
-        if (rem > 0 && (a.type === 'MARKET' || a.price! <= p)) {
-          cumAsk += rem;
-        }
+        if (rem <= 0) continue;
+        const px = a.type === 'MARKET' ? this.limitDown : a.price!;
+        if (px <= p) cumAsk += rem;
+        if (px < p) strictAsk += rem;
       }
 
       const matched = Math.min(cumBid, cumAsk);
       if (matched <= 0) continue;
 
-      const imbalance = Math.abs(cumBid - cumAsk);
-      const diffFromLast = Math.abs(p - this.lastPrice);
+      // 規則 1：決定價之上（下）的積極申報必須全部成交。
+      if (strictBid > matched || strictAsk > matched) continue;
+      // 規則 2：至少一方在決定價全部滿足。
+      if (cumBid !== matched && cumAsk !== matched) continue;
 
-      if (
-        matched > maxMatchedVol ||
-        (matched === maxMatchedVol && imbalance < minImbalance) ||
-        (matched === maxMatchedVol && imbalance === minImbalance && diffFromLast < minDiffFromLast)
-      ) {
+      const diffFromLast = Math.abs(p - this.lastPrice);
+      if (matched > maxMatchedVol || (matched === maxMatchedVol && diffFromLast < minDiffFromLast)) {
         maxMatchedVol = matched;
-        minImbalance = imbalance;
         minDiffFromLast = diffFromLast;
         bestPrice = p;
       }
     }
 
-    if (maxMatchedVol <= 0) return null;
+    if (bestPrice === null || maxMatchedVol <= 0) return null;
     const quote = { price: bestPrice, volume: maxMatchedVol };
     this.lastSimulatedQuote = quote;
     return quote;
