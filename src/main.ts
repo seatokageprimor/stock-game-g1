@@ -1,7 +1,6 @@
 import { LocalMarketAdapter, type SimulationStepEvent } from './core/LocalMarketAdapter';
 import { TickSystem } from './core/TickSystem';
 import { ChartRenderer } from './ui/ChartRenderer';
-import { resolveQuoteLamp } from './ui/quoteLamp';
 import { MarketMakerBot } from './ai/MarketMakerBot';
 import { SaveManager } from './storage/SaveManager';
 import {
@@ -9,7 +8,27 @@ import {
   FUTURES_MULTIPLIER,
   INDEX_SYMBOL,
 } from './config/stocks';
-import type { ChartViewMode, OrderSide, OrderType, PerformanceStats, SectorId } from './types/market';
+import type { ChartViewMode, OrderBookSnapshot, OrderSide, OrderType, PerformanceStats, SectorId } from './types/market';
+
+/**
+ * 決定報價顯示用的價格，以及要不要亮漲跌停燈。
+ *
+ * 試撮有模擬成交價時以模擬價為準；沒有模擬價（例如漲停鎖死、對手方掛單為零）時沿用最後成交價。
+ * 最後成交價若已在漲跌停，一樣要亮燈——收盤試撮常遇到鎖漲停／鎖跌停、沒有新成交的狀況。
+ * 昨收不會等於今天的漲跌停（漲跌停以昨收推算），所以不必擔心拿昨收冒充。
+ */
+function resolveQuoteLamp(
+  ob: OrderBookSnapshot,
+  isIndex: boolean
+): { activePrice: number; isLimitUp: boolean; isLimitDown: boolean } {
+  const hasSimQuote = ob.isSimulated === true && ob.simulatedPrice !== undefined;
+  const activePrice = hasSimQuote ? ob.simulatedPrice! : ob.lastPrice;
+  return {
+    activePrice,
+    isLimitUp: !isIndex && activePrice >= ob.limitUp,
+    isLimitDown: !isIndex && activePrice <= ob.limitDown,
+  };
+}
 
 const STEP_SEC = 0.5;
 const BASE_REAL_SPEED = 30; // 原本遊戲預設速度即為現實時間的 30x
