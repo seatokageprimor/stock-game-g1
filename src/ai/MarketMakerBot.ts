@@ -712,12 +712,7 @@ export class MarketMakerBot {
   ): Promise<void> {
     let cappedQty = Math.max(1, Math.round(totalQty));
 
-    // 漲跌幅 ≥9.5%／貼漲跌停：掛單也一律改市價（老大 12-09 定）。
-    if (this.isLimitMove(symbol)) {
-      await this.placeMarketOrder(accountId, symbol, side, cappedQty, traderTier);
-      return;
-    }
-
+    // 只有主動單（safeTakeOrder）在 9.3% 以上轉市價；被動掛單維持限價排隊。
     if (!this.market.isFuturesSymbol(symbol)) {
       // 貼到漲跌停時，被動單價夾在漲停／跌停內，讓另一邊永遠有人排隊。
       const limitOb = this.market.getOrderBook(symbol);
