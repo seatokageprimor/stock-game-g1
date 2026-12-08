@@ -1,17 +1,19 @@
 {
   "name": "stock-game-g1",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
-    "preview": "vite preview"
+    "build": "tsc && vite build --config vite.config.ts",
+    "preview": "vite preview",
+    "sim": "tsx scripts/simulate.ts"
   },
   "devDependencies": {
     "tsx": "^4.23.15",
     "typescript": "~7.0.2",
     "vite": "^8.4.0",
+    "vite-plugin-singlefile": "^2.0.1",
     "vitest": "^5.1.2"
   }
 }

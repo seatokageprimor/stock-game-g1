@@ -1,0 +1,1003 @@
+import { OrderRejectError, type LocalMarketAdapter } from '../core/LocalMarketAdapter';
+import { TickSystem } from '../core/TickSystem';
+import type { OrderSide, TraderTier } from '../types/market';
+import type { BotProfile } from './bots.config';
+import {
+  executeActiveEtfFundStrategy,
+  executeCtaTrendFundStrategy,
+  executeFuturesMarketMakerStrategy,
+  executeIndexPairArbStrategy,
+  executeMomentumWhaleStrategy,
+  executeOvernightDayTraderStrategy,
+  executePassiveLongFundStrategy,
+  executePropDealerStrategy,
+  executeRetailSwarmStrategy,
+  executeValueInstitutionStrategy,
+  type DiagReason,
+  type StrategyContext,
+  type WhalePhase,
+  type WhaleState,
+} from './strategies';
+
+export type { DiagReason, WhalePhase, WhaleState } from './strategies';
+
+export interface LevelHealthState {
+  anchorPrice: number;
+  askRemaining: number;
+  bidRemaining: number;
+}
+
+export interface PassiveContribution {
+  buyQty: number;
+  sellQty: number;
+}
+
+export interface EcosystemSnapshotState {
+  whales: Record<string, WhaleState[]>;
+  instFairValues?: Record<string, number>;
+  rollingHighs?: Record<string, number>;
+  levelHealth?: Record<string, LevelHealthState>;
+  passiveOrderIds?: Record<string, string[]>;
+  passiveBookBySymbol?: Record<string, Record<string, PassiveContribution>>;
+}
+
+export class MarketMakerBot {
+  private market: LocalMarketAdapter;
+  private passiveOrderIds = new Map<string, string[]>();
+  private tickLevelAllocated = new Map<string, number>();
+  private passiveBookBySymbol = new Map<string, Map<string, PassiveContribution>>();
+  private whalesBySymbol = new Map<string, WhaleState[]>();
+  private instFairValues = new Map<string, number>();
+  private rollingHighs = new Map<string, number>();
+  private levelHealth = new Map<string, LevelHealthState>();
+  private strategyCtx: StrategyContext;
+
+  diagnosticsEnabled = false;
+  private diagCounts = new Map<string, number>();
+
+  constructor(market: LocalMarketAdapter) {
+    this.market = market;
+    this.strategyCtx = {
+      market: this.market,
+      rng: this.market.rng,
+      trackPassive: (sym, id) => this.trackPassive(sym, id),
+      placeSplitBookOrders: (accId, sym, side, price, qty, isDeep, slice, tier, postOnly) =>
+        this.placeSplitBookOrders(accId, sym, side, price, qty, isDeep, slice, tier, postOnly),
+      safeTakeOrder: (accId, sym, side, price, qty, tier) =>
+        this.safeTakeOrder(accId, sym, side, price, qty, tier),
+      getWhaleState: (sym, bot) => this.getOrCreateWhaleState(sym, bot),
+      getDrawdownFromHigh: (sym, currentPrice) => this.getDrawdownFromHigh(sym, currentPrice),
+      recordDiag: (sym, botId, reason) => this.recordDiag(sym, botId, reason),
+    };
+  }
+
+  private getDrawdownFromHigh(symbol: string, currentPrice: number): number {
+    if (this.market.isFuturesSymbol(symbol) || currentPrice <= 0) return 0;
+    const prevHigh = this.rollingHighs.get(symbol) ?? currentPrice;
+    if (currentPrice >= prevHigh) {
+      this.rollingHighs.set(symbol, currentPrice);
+      return 0;
+    }
+    const decayedHigh = Math.max(currentPrice, prevHigh * 0.99997);
+    this.rollingHighs.set(symbol, decayedHigh);
+    return (decayedHigh - currentPrice) / decayedHigh;
+  }
+
+  private recordDiag(symbol: string, botId: string, reason: DiagReason): void {
+    if (!this.diagnosticsEnabled) return;
+    const day = this.market.getGameClock().tradingDay;
+    const key = `${day}|${symbol}|${botId}|${reason}`;
+    this.diagCounts.set(key, (this.diagCounts.get(key) ?? 0) + 1);
+  }
+
+  private recordRejectError(symbol: string, botId: string, err: unknown): void {
+    if (!this.diagnosticsEnabled) return;
+    if (err instanceof OrderRejectError) {
+      if (err.code === 'MARGIN') {
+        this.recordDiag(symbol, botId, 'REJECT_MARGIN');
+        return;
+      }
+      if (err.code === 'PRICE') {
+        this.recordDiag(symbol, botId, 'REJECT_PRICE');
+        return;
+      }
+    }
+    this.recordDiag(symbol, botId, 'REJECT_OTHER');
+  }
+
+  getDiagnostics(): Record<string, number> {
+    return Object.fromEntries(this.diagCounts.entries());
+  }
+
+  resetDiagnostics(): void {
+    this.diagCounts.clear();
+  }
+
+  private getBaseLevelHealth(symbol: string): number {
+    const capTier = this.market.getStockCapTier(symbol);
+    const rand = this.market.rng.next();
+    if (capTier === 'LARGE') return 650 + Math.floor(rand * 200);
+    if (capTier === 'MID') return 180 + Math.floor(rand * 70);
+    return 55 + Math.floor(rand * 30);
+  }
+
+  private syncLevelHealth(symbol: string, lastPrice: number): LevelHealthState {
+    let state = this.levelHealth.get(symbol);
+    if (!state || state.anchorPrice !== lastPrice) {
+      const base = this.getBaseLevelHealth(symbol);
+      state = {
+        anchorPrice: lastPrice,
+        askRemaining: base,
+        bidRemaining: base,
+      };
+      this.levelHealth.set(symbol, state);
+    }
+    return state;
+  }
+
+  private recordPassiveContribution(
+    symbol: string,
+    accountId: string,
+    side: 'BUY' | 'SELL',
+    qty: number
+  ): void {
+    if (qty <= 0) return;
+    let symMap = this.passiveBookBySymbol.get(symbol);
+    if (!symMap) {
+      symMap = new Map();
+      this.passiveBookBySymbol.set(symbol, symMap);
+    }
+    const prev = symMap.get(accountId) ?? { buyQty: 0, sellQty: 0 };
+    if (side === 'BUY') {
+      prev.buyQty += qty;
+    } else {
+      prev.sellQty += qty;
+    }
+    symMap.set(accountId, prev);
+  }
+
+  private getOrCreateWhaleState(symbol: string, bot: BotProfile): WhaleState {
+    let list = this.whalesBySymbol.get(symbol);
+    if (!list) {
+      list = [];
+      this.whalesBySymbol.set(symbol, list);
+    }
+    let state = list.find((w) => w.accountId === bot.id);
+    if (!state) {
+      const rng = this.market.rng;
+      let initPhase: WhalePhase = 'ACCUMULATE';
+      let initBias = 0.2;
+      if (bot.strategy === 'OVERNIGHT_DAY_TRADER') {
+        initPhase = 'ACCUMULATE';
+        initBias = 0.75;
+      } else if (bot.id.includes('2')) {
+        initPhase = 'ACCUMULATE';
+        initBias = -0.85;
+      } else if (bot.id === 'macro_hedge_fund') {
+        initPhase = rng.next() < 0.55 ? 'PUMP' : 'ACCUMULATE';
+        initBias = 0.7;
+      } else if (bot.id === 'tech_momentum_hf') {
+        initPhase = 'PUMP';
+        initBias = 0.85;
+      } else if (bot.id === 'event_arb_hf') {
+        initPhase = rng.next() < 0.5 ? 'PUMP' : 'DUMP';
+        initBias = (rng.next() - 0.45) * 1.1;
+      } else {
+        initPhase = rng.next() < 0.65 ? 'ACCUMULATE' : 'PUMP';
+        initBias = 0.65;
+      }
+
+      const initQty = this.market.getAccountState(bot.id).positions[symbol]?.quantity ?? 0;
+      state = {
+        accountId: bot.id,
+        phase: initPhase,
+        ticksLeft: 24 + Math.floor(rng.next() * 36),
+        targetQty: Math.round(900 * bot.aggression),
+        bias: initBias,
+        trackedDay: this.market.getGameClock().tradingDay,
+        standDownToday: false,
+        standDownPrice: 0,
+        overnightDumpTarget: bot.strategy === 'OVERNIGHT_DAY_TRADER' && initQty > 0 ? initQty : 0,
+      };
+      list.push(state);
+    }
+    return state;
+  }
+
+  exportPhases(): EcosystemSnapshotState {
+    const whales: Record<string, WhaleState[]> = {};
+    for (const [sym, list] of this.whalesBySymbol.entries()) {
+      whales[sym] = structuredClone(list);
+    }
+    const instFairValues: Record<string, number> = {};
+    for (const [sym, val] of this.instFairValues.entries()) {
+      instFairValues[sym] = val;
+    }
+    const rollingHighs: Record<string, number> = {};
+    for (const [sym, val] of this.rollingHighs.entries()) {
+      rollingHighs[sym] = val;
+    }
+    const levelHealth: Record<string, LevelHealthState> = {};
+    for (const [sym, st] of this.levelHealth.entries()) {
+      levelHealth[sym] = structuredClone(st);
+    }
+    const passiveOrderIds: Record<string, string[]> = {};
+    for (const [sym, ids] of this.passiveOrderIds.entries()) {
+      passiveOrderIds[sym] = [...ids];
+    }
+    const passiveBookBySymbol: Record<string, Record<string, PassiveContribution>> = {};
+    for (const [sym, symMap] of this.passiveBookBySymbol.entries()) {
+      const rec: Record<string, PassiveContribution> = {};
+      for (const [accId, contrib] of symMap.entries()) {
+        rec[accId] = { ...contrib };
+      }
+      passiveBookBySymbol[sym] = rec;
+    }
+    return { whales, instFairValues, rollingHighs, levelHealth, passiveOrderIds, passiveBookBySymbol };
+  }
+
+  importPhases(saved?: EcosystemSnapshotState): void {
+    if (saved?.whales) {
+      this.whalesBySymbol.clear();
+      for (const [sym, list] of Object.entries(saved.whales)) {
+        if (Array.isArray(list)) {
+          this.whalesBySymbol.set(sym, structuredClone(list));
+        }
+      }
+    }
+    if (saved?.instFairValues) {
+      this.instFairValues.clear();
+      for (const [sym, val] of Object.entries(saved.instFairValues)) {
+        if (Number.isFinite(val) && val > 0) {
+          this.instFairValues.set(sym, val);
+        }
+      }
+    }
+    if (saved?.rollingHighs) {
+      this.rollingHighs.clear();
+      for (const [sym, val] of Object.entries(saved.rollingHighs)) {
+        if (Number.isFinite(val) && val > 0) {
+          this.rollingHighs.set(sym, val);
+        }
+      }
+    }
+    if (saved?.levelHealth) {
+      this.levelHealth.clear();
+      for (const [sym, st] of Object.entries(saved.levelHealth)) {
+        if (st && Number.isFinite(st.anchorPrice)) {
+          this.levelHealth.set(sym, structuredClone(st));
+        }
+      }
+    }
+    if (saved?.passiveOrderIds) {
+      this.passiveOrderIds.clear();
+      for (const [sym, ids] of Object.entries(saved.passiveOrderIds)) {
+        if (Array.isArray(ids)) {
+          this.passiveOrderIds.set(sym, [...ids]);
+        }
+      }
+    }
+    if (saved?.passiveBookBySymbol) {
+      this.passiveBookBySymbol.clear();
+      for (const [sym, rec] of Object.entries(saved.passiveBookBySymbol)) {
+        const symMap = new Map<string, PassiveContribution>();
+        for (const [accId, contrib] of Object.entries(rec)) {
+          symMap.set(accId, { ...contrib });
+        }
+        this.passiveBookBySymbol.set(sym, symMap);
+      }
+    }
+  }
+
+  private getInstFairValue(symbol: string, refPrice: number, ob: ReturnType<LocalMarketAdapter['getOrderBook']>): number {
+    const rng = this.market.rng;
+    if (this.market.isFuturesSymbol(symbol)) {
+      const session = this.market.getGameClock().session;
+      const spotIndex =
+        session === 'PRE_OPEN' || session === 'PRE_CLOSE'
+          ? this.market.getSimulatedIndexPoints()
+          : this.market.getIndexQuote().lastPoints;
+      const settleInfo = this.market.getFuturesSettlementInfo();
+      const basisNoise = settleInfo.isSettlementDay ? 0 : (rng.next() - 0.48) * 15;
+      return TickSystem.snapPrice(
+        Math.max(ob.limitDown, Math.min(ob.limitUp, spotIndex + basisNoise)),
+        true
+      );
+    }
+
+    const valuation = this.market.getStockValuation(symbol);
+    const fundamentalTarget = valuation?.effectiveFairValue ?? refPrice;
+    const bandLow = valuation?.fairValueLow ?? refPrice * 0.8;
+    const bandHigh = valuation?.fairValueHigh ?? refPrice * 1.25;
+
+    let fv = this.instFairValues.get(symbol);
+    if (!fv || !Number.isFinite(fv) || fv < bandLow * 0.7 || fv > bandHigh * 1.3) {
+      const initNoise = (rng.next() - 0.5) * 0.02;
+      fv = TickSystem.snapPrice(
+        Math.max(bandLow, Math.min(bandHigh, fundamentalTarget * (1 + initNoise))),
+        false
+      );
+      this.instFairValues.set(symbol, fv);
+      return fv;
+    }
+
+    if (rng.next() < 0.16) {
+      const pull = (fundamentalTarget - fv) * 0.08;
+      const trendDrift = fundamentalTarget * (rng.next() - 0.5) * 0.005;
+      const nextFv = TickSystem.snapPrice(
+        Math.max(bandLow, Math.min(bandHigh, fv + pull + trendDrift)),
+        false
+      );
+      this.instFairValues.set(symbol, nextFv);
+      return nextFv;
+    }
+    return fv;
+  }
+
+  async tick(): Promise<void> {
+    const session = this.market.getGameClock().session;
+    if (session === 'CLOSED') return;
+
+    this.tickLevelAllocated.clear();
+    const bots = this.market.getBotProfiles();
+    const symbols = this.market.getRegisteredSymbols();
+
+    const orderedSymbols = [
+      ...symbols.filter((s) => !s.isFutures),
+      ...symbols.filter((s) => s.isFutures),
+    ];
+
+    for (const { symbol } of orderedSymbols) {
+      if (session === 'PRE_OPEN' || session === 'PRE_CLOSE') {
+        await this.tickCallAuctionSymbol(symbol, session, bots);
+      } else {
+        await this.tickSymbol(symbol, bots);
+      }
+    }
+
+    if (session === 'TRADING') {
+      for (const bot of bots) {
+        if (bot.strategy === 'INDEX_PAIR_ARB') {
+          await executeIndexPairArbStrategy(this.strategyCtx, bot);
+        }
+      }
+    }
+  }
+
+  private async tickCallAuctionSymbol(
+    symbol: string,
+    session: 'PRE_OPEN' | 'PRE_CLOSE',
+    bots: BotProfile[]
+  ): Promise<void> {
+    const params = this.market.getMarketMakerParams(symbol);
+    if (!params.enabled) return;
+
+    await this.clearPassiveOrders(symbol);
+    this.passiveBookBySymbol.delete(symbol);
+
+    const rng = this.market.rng;
+    const isFutures = this.market.isFuturesSymbol(symbol);
+    const ob = this.market.getOrderBook(symbol);
+    const refPrice = this.market.getRefPrice(symbol);
+    const fairValue = this.getInstFairValue(symbol, refPrice, ob);
+    const valuation = this.market.getStockValuation(symbol);
+    const newsBias = valuation?.news.momentumBias ?? 0;
+    const regimeBias = valuation ? Math.sin(valuation.fundamental.regimePhase) * 0.35 : 0;
+    const liqScale = isFutures ? 1.5 : (valuation?.fundamental.liquidityScore ?? 1.8);
+    const floatLots = isFutures ? 500_000 : (valuation?.fundamental.floatLots ?? 200_000);
+    const anchor = isFutures
+      ? fairValue
+      : session === 'PRE_OPEN'
+        ? refPrice
+        : ob.lastPrice;
+
+    if (isFutures) {
+      const futMmBot = bots.find((b) => b.strategy === 'FUTURES_MARKET_MAKER');
+      if (futMmBot) {
+        await executeFuturesMarketMakerStrategy(this.strategyCtx, futMmBot, symbol, fairValue, 0);
+      }
+    } else {
+      const dealerBot = bots.find((b) => b.strategy === 'PROP_DEALER');
+      if (dealerBot) {
+        await executePropDealerStrategy(this.strategyCtx, dealerBot, symbol, refPrice, newsBias, liqScale);
+      }
+      for (const pBot of bots) {
+        if (pBot.strategy === 'PASSIVE_LONG_FUND') {
+          await executePassiveLongFundStrategy(this.strategyCtx, pBot, symbol, refPrice, newsBias, liqScale, floatLots);
+        } else if (pBot.strategy === 'ACTIVE_ETF_FUND') {
+          await executeActiveEtfFundStrategy(this.strategyCtx, pBot, symbol, refPrice, newsBias, liqScale, floatLots);
+        } else if (pBot.strategy === 'OVERNIGHT_DAY_TRADER') {
+          await executeOvernightDayTraderStrategy(this.strategyCtx, pBot, symbol, refPrice, newsBias, floatLots);
+        }
+      }
+    }
+
+    const capTier = this.market.getStockCapTier(symbol);
+    const valueBots = bots.filter((b) => b.strategy === 'VALUE_INSTITUTION' && !isFutures);
+    const instMax = this.market.getInstMaxLots(symbol);
+    const shift = fairValue * (newsBias * 0.015 + regimeBias * 0.01);
+    const auctionAnchor = TickSystem.snapPrice(
+      Math.max(ob.limitDown, Math.min(ob.limitUp, anchor * 0.7 + (fairValue + shift) * 0.3)),
+      isFutures
+    );
+    const tierBaseQty = isFutures
+      ? 12
+      : Math.max(8, Math.min(600, Math.round(instMax * 0.004 * Math.sqrt(liqScale))));
+
+    for (const vBot of valueBots) {
+      if (capTier === 'SMALL') {
+        this.recordDiag(symbol, vBot.id, 'SKIP_CAP_TIER');
+        continue;
+      }
+      const tierWeight =
+        capTier === 'LARGE'
+          ? vBot.group === 'FOREIGN'
+            ? 1.25
+            : 0.35
+          : vBot.group === 'TRUST'
+            ? 1.35
+            : 0.45;
+
+      const instInv = this.market.getAccountState(vBot.id).positions[symbol]?.quantity ?? 0;
+      if (instInv >= instMax) this.recordDiag(symbol, vBot.id, 'SKIP_POSITION_CAP');
+      if (instInv <= -instMax) this.recordDiag(symbol, vBot.id, 'SKIP_POSITION_CAP');
+
+      let bidP = auctionAnchor;
+      let askP = auctionAnchor;
+      for (let lvl = 1; lvl <= 5; lvl++) {
+        const levelQty = Math.max(2, Math.round(tierBaseQty * lvl * vBot.aggression * tierWeight));
+        if (TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, isFutures) && instInv < instMax) {
+          await this.placeSplitBookOrders(vBot.id, symbol, 'BUY', bidP, levelQty, false, Math.max(5, Math.round(tierBaseQty * 0.25)), vBot.traderTier, false);
+        }
+        if (TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, isFutures) && instInv > -instMax) {
+          await this.placeSplitBookOrders(vBot.id, symbol, 'SELL', askP, levelQty, false, Math.max(5, Math.round(tierBaseQty * 0.25)), vBot.traderTier, false);
+        }
+        bidP = TickSystem.stepDown(bidP, isFutures);
+        askP = TickSystem.stepUp(askP, isFutures);
+      }
+    }
+
+    const whaleBots = bots.filter((b) => b.strategy === 'MOMENTUM_WHALE');
+    const retailBot = bots.find((b) => b.strategy === 'RETAIL_SWARM');
+    if (whaleBots.length > 0 && retailBot) {
+      const chosenWhale = whaleBots[Math.floor(rng.next() * whaleBots.length)];
+      const counterBot = isFutures
+        ? (whaleBots.find((b) => b.id !== chosenWhale.id) ?? retailBot)
+        : retailBot;
+      const bullThreshold = 0.5 - (newsBias + regimeBias) * 0.22;
+      const isBullishBias = rng.next() > bullThreshold;
+      const baseTick = TickSystem.getTickSize(auctionAnchor, isFutures);
+      const offsetTicks = Math.floor(rng.next() * 5) - 2 + Math.round((newsBias + regimeBias) * 2);
+      const crossPrice = TickSystem.snapPrice(
+        Math.max(ob.limitDown, Math.min(ob.limitUp, auctionAnchor + offsetTicks * baseTick)),
+        isFutures
+      );
+
+      if (TickSystem.isValidPrice(crossPrice, ob.limitUp, ob.limitDown, isFutures)) {
+        const crossQty = isFutures
+          ? 4 + Math.floor(rng.next() * 8)
+          : Math.max(6, Math.round(tierBaseQty * 0.4));
+        try {
+          const o1 = await this.market.placeOrder({
+            accountId: chosenWhale.id,
+            symbol,
+            side: isBullishBias ? 'BUY' : 'SELL',
+            type: 'LIMIT',
+            price: crossPrice,
+            quantity: Math.min(499, crossQty),
+            traderTier: chosenWhale.traderTier,
+          });
+          this.recordDiag(symbol, chosenWhale.id, 'PLACED_PASSIVE');
+          if (o1.status === 'OPEN' || o1.status === 'PARTIAL') this.trackPassive(symbol, o1.id);
+        } catch (err) {
+          this.recordRejectError(symbol, chosenWhale.id, err);
+        }
+
+        try {
+          const o2 = await this.market.placeOrder({
+            accountId: counterBot.id,
+            symbol,
+            side: isBullishBias ? 'SELL' : 'BUY',
+            type: 'LIMIT',
+            price: crossPrice,
+            quantity: Math.min(499, Math.max(2, Math.round(crossQty * 0.85))),
+            traderTier: counterBot.traderTier,
+          });
+          this.recordDiag(symbol, counterBot.id, 'PLACED_PASSIVE');
+          if (o2.status === 'OPEN' || o2.status === 'PARTIAL') this.trackPassive(symbol, o2.id);
+        } catch (err) {
+          this.recordRejectError(symbol, counterBot.id, err);
+        }
+      }
+    }
+  }
+
+  private async tickSymbol(symbol: string, bots: BotProfile[]): Promise<void> {
+    const params = this.market.getMarketMakerParams(symbol);
+    if (!params.enabled) return;
+
+    await this.clearPassiveOrders(symbol);
+    this.passiveBookBySymbol.delete(symbol);
+
+    const isFutures = this.market.isFuturesSymbol(symbol);
+    const ob = this.market.getOrderBook(symbol);
+    if (!isFutures) {
+      this.syncLevelHealth(symbol, ob.lastPrice);
+    }
+
+    const refPrice = this.market.getRefPrice(symbol);
+    const valuation = this.market.getStockValuation(symbol);
+    const fairValue = this.getInstFairValue(symbol, refPrice, ob);
+    const newsBias = valuation?.news.momentumBias ?? 0;
+    const liqScale = isFutures ? 2.2 : (valuation?.fundamental.liquidityScore ?? 1.0);
+    const floatLots = isFutures ? 500_000 : (valuation?.fundamental.floatLots ?? 200_000);
+
+    const recentTrades = this.market.getRecentTrades(symbol, 20);
+    const intraday = this.market.getIntradayPoints(symbol);
+    const vwap = intraday.length > 0 ? intraday[intraday.length - 1].vwap : refPrice;
+
+    const indexQuote = this.market.getIndexQuote();
+    const beta = this.market.getSymbolBeta(symbol);
+    const rawIndexPct = indexQuote.changePct / 100;
+    const isDefensive = !isFutures && beta < 0.9;
+    const indexDrift = isFutures
+      ? 0
+      : isDefensive && rawIndexPct < -0.02
+        ? rawIndexPct * 0.12
+        : rawIndexPct * beta * 0.35;
+
+    const flowImbalance = this.calcOrderFlowImbalance(recentTrades);
+
+    if (isFutures) {
+      for (const bot of bots) {
+        if (bot.strategy === 'FUTURES_MARKET_MAKER') {
+          await executeFuturesMarketMakerStrategy(this.strategyCtx, bot, symbol, fairValue, flowImbalance);
+        }
+      }
+    } else {
+      for (const bot of bots) {
+        if (bot.strategy === 'PROP_DEALER') {
+          await executePropDealerStrategy(this.strategyCtx, bot, symbol, refPrice, newsBias, liqScale);
+        } else if (bot.strategy === 'PASSIVE_LONG_FUND') {
+          await executePassiveLongFundStrategy(this.strategyCtx, bot, symbol, refPrice, newsBias, liqScale, floatLots);
+        } else if (bot.strategy === 'ACTIVE_ETF_FUND') {
+          await executeActiveEtfFundStrategy(this.strategyCtx, bot, symbol, refPrice, newsBias, liqScale, floatLots);
+        }
+      }
+    }
+
+    if (!isFutures) {
+      for (const bot of bots) {
+        if (bot.strategy === 'VALUE_INSTITUTION') {
+          await executeValueInstitutionStrategy(
+            this.strategyCtx,
+            bot,
+            symbol,
+            fairValue,
+            indexDrift,
+            isDefensive,
+            rawIndexPct,
+            liqScale,
+            false
+          );
+        }
+      }
+    }
+
+    for (const bot of bots) {
+      if (bot.strategy === 'RETAIL_SWARM') {
+        await executeRetailSwarmStrategy(
+          this.strategyCtx,
+          bot,
+          symbol,
+          refPrice,
+          vwap,
+          recentTrades,
+          indexDrift,
+          newsBias,
+          liqScale,
+          floatLots
+        );
+      }
+    }
+
+    for (const bot of bots) {
+      if (bot.strategy === 'CTA_TREND_FUND') {
+        await executeCtaTrendFundStrategy(
+          this.strategyCtx,
+          bot,
+          symbol,
+          refPrice,
+          vwap,
+          newsBias,
+          floatLots
+        );
+      } else if (bot.strategy === 'OVERNIGHT_DAY_TRADER') {
+        await executeOvernightDayTraderStrategy(
+          this.strategyCtx,
+          bot,
+          symbol,
+          refPrice,
+          newsBias,
+          floatLots
+        );
+      } else if (bot.strategy === 'MOMENTUM_WHALE') {
+        await executeMomentumWhaleStrategy(
+          this.strategyCtx,
+          bot,
+          symbol,
+          refPrice,
+          newsBias,
+          liqScale,
+          floatLots
+        );
+      }
+    }
+  }
+
+  private calcOrderFlowImbalance(trades: ReturnType<LocalMarketAdapter['getRecentTrades']>): number {
+    if (trades.length === 0) return 0;
+    let buyVol = 0;
+    let sellVol = 0;
+    for (const t of trades) {
+      if (t.aggressorSide === 'BUY') buyVol += t.quantity;
+      else if (t.aggressorSide === 'SELL') sellVol += t.quantity;
+    }
+    const total = buyVol + sellVol;
+    if (total < 15) return 0;
+    return (buyVol - sellVol) / total;
+  }
+
+  private async clearPassiveOrders(symbol: string): Promise<void> {
+    const ids = this.passiveOrderIds.get(symbol) ?? [];
+    for (const id of ids) {
+      await this.market.cancelOrder(id);
+    }
+    this.passiveOrderIds.set(symbol, []);
+  }
+
+  private trackPassive(symbol: string, orderId: string, _side?: OrderSide, _price?: number): void {
+    const ids = this.passiveOrderIds.get(symbol) ?? [];
+    ids.push(orderId);
+    this.passiveOrderIds.set(symbol, ids);
+  }
+
+  private async placeSplitBookOrders(
+    accountId: string,
+    symbol: string,
+    side: 'BUY' | 'SELL',
+    price: number,
+    totalQty: number,
+    isDeep: boolean,
+    icebergSliceBase: number,
+    traderTier: TraderTier,
+    isPostOnly = true
+  ): Promise<void> {
+    let cappedQty = Math.max(1, Math.round(totalQty));
+
+    if (!this.market.isFuturesSymbol(symbol) && isPostOnly) {
+      const ob = this.market.getOrderBook(symbol);
+      const capTier = this.market.getStockCapTier(symbol);
+      const tickSize = TickSystem.getTickSize(ob.lastPrice, false);
+      const isLevel1 = Math.abs(price - ob.lastPrice) <= tickSize * 1.1;
+
+      if (side === 'BUY' && price >= ob.lastPrice) {
+        this.recordDiag(symbol, accountId, 'SKIP_LEVEL_GATE');
+        return;
+      }
+      if (side === 'SELL' && price <= ob.lastPrice) {
+        this.recordDiag(symbol, accountId, 'SKIP_LEVEL_GATE');
+        return;
+      }
+
+      const health = this.syncLevelHealth(symbol, ob.lastPrice);
+      const maxLevelTotal = isLevel1
+        ? Math.max(1, side === 'SELL' ? health.askRemaining : health.bidRemaining)
+        : capTier === 'LARGE'
+          ? 650
+          : capTier === 'MID'
+            ? 220
+            : 75;
+
+      const key = `${symbol}:${side}:${price}`;
+      const alreadyAllocated = this.tickLevelAllocated.get(key) ?? 0;
+      if (alreadyAllocated >= maxLevelTotal) {
+        this.recordDiag(symbol, accountId, 'SKIP_LEVEL_GATE');
+        return;
+      }
+
+      cappedQty = Math.min(cappedQty, maxLevelTotal - alreadyAllocated);
+      this.tickLevelAllocated.set(key, alreadyAllocated + cappedQty);
+      this.recordPassiveContribution(symbol, accountId, side, cappedQty);
+    }
+
+    if (cappedQty <= 0) return;
+
+    let remaining = cappedQty;
+    let maxSplits = 4;
+
+    while (remaining > 0 && maxSplits-- > 0) {
+      const chunkQty = Math.min(499, remaining);
+      remaining -= chunkQty;
+
+      try {
+        const order = await this.market.placeOrder({
+          accountId,
+          symbol,
+          side,
+          type: isDeep ? 'ICEBERG' : 'LIMIT',
+          price,
+          quantity: chunkQty,
+          displayQuantity: isDeep ? Math.min(chunkQty, Math.max(15, icebergSliceBase)) : undefined,
+          traderTier,
+          isPostOnly,
+        });
+        this.recordDiag(symbol, accountId, 'PLACED_PASSIVE');
+        if (order.status === 'OPEN' || order.status === 'PARTIAL') {
+          this.trackPassive(symbol, order.id);
+        }
+      } catch (err) {
+        this.recordRejectError(symbol, accountId, err);
+        break;
+      }
+    }
+  }
+
+  private pickWeightedLiquidityProvider(
+    symbol: string,
+    takerSide: 'BUY' | 'SELL',
+    excludeAccountId: string
+  ): BotProfile | undefined {
+    const rng = this.market.rng;
+    const bots = this.market.getBotProfiles();
+    const passiveSide: 'BUY' | 'SELL' = takerSide === 'BUY' ? 'SELL' : 'BUY';
+    const symMap = this.passiveBookBySymbol.get(symbol);
+
+    const candidates: { bot: BotProfile; weight: number }[] = [];
+    let totalWeight = 0;
+
+    if (symMap) {
+      for (const [accId, contrib] of symMap.entries()) {
+        if (accId === excludeAccountId) continue;
+        const w = passiveSide === 'SELL' ? contrib.sellQty : contrib.buyQty;
+        if (w <= 0) continue;
+        const bot = bots.find((b) => b.id === accId);
+        if (bot) {
+          candidates.push({ bot, weight: w });
+          totalWeight += w;
+        }
+      }
+    }
+
+    if (totalWeight > 0 && candidates.length > 0) {
+      let roll = rng.next() * totalWeight;
+      for (const item of candidates) {
+        roll -= item.weight;
+        if (roll <= 0) {
+          return item.bot;
+        }
+      }
+      return candidates[candidates.length - 1].bot;
+    }
+
+    const capTier = this.market.getStockCapTier(symbol);
+    if (capTier === 'LARGE') {
+      const foreignFallback = bots.filter(
+        (b) => (b.id === 'foreign_value_1' || b.id === 'foreign_sovereign_1' || b.strategy === 'PASSIVE_LONG_FUND') && b.id !== excludeAccountId
+      );
+      if (foreignFallback.length > 0) {
+        return foreignFallback[Math.floor(rng.next() * foreignFallback.length)];
+      }
+    }
+    if (capTier === 'MID') {
+      const midFallback = bots.filter(
+        (b) => (b.id === 'trust_growth_1' || b.strategy === 'PASSIVE_LONG_FUND' || b.strategy === 'PROP_DEALER') && b.id !== excludeAccountId
+      );
+      if (midFallback.length > 0) {
+        return midFallback[Math.floor(rng.next() * midFallback.length)];
+      }
+    }
+    return bots.find((b) => b.id !== excludeAccountId && b.strategy === 'PROP_DEALER') ?? bots[0];
+  }
+
+  private async safeTakeOrder(
+    accountId: string,
+    symbol: string,
+    side: 'BUY' | 'SELL',
+    price: number,
+    quantity: number,
+    traderTier: TraderTier
+  ): Promise<void> {
+    if (quantity <= 0) return;
+
+    if (!this.market.isFuturesSymbol(symbol)) {
+      const ob = this.market.getOrderBook(symbol);
+      const health = this.syncLevelHealth(symbol, ob.lastPrice);
+      const provider = this.pickWeightedLiquidityProvider(symbol, side, accountId);
+
+      // 1. 若有玩家掛在最優價的真實限價單（非 bot 被動單），優先撮合玩家單
+      let remaining = quantity;
+      const bestOpp = side === 'BUY' ? ob.asks[0] : ob.bids[0];
+      const hasPlayerOrderAtBest =
+        bestOpp &&
+        this.market
+          .getOpenOrders(symbol)
+          .some((o) => o.side !== side && o.price === bestOpp.price);
+
+      if (bestOpp && hasPlayerOrderAtBest) {
+        const directQty = Math.min(remaining, bestOpp.visibleQuantity);
+        if (directQty > 0) {
+          try {
+            const directOrder = await this.market.placeOrder({
+              accountId,
+              symbol,
+              side,
+              type: 'LIMIT',
+              price: bestOpp.price,
+              quantity: directQty,
+              traderTier,
+            });
+            this.recordDiag(symbol, accountId, 'PLACED_TAKE');
+            remaining -= directOrder.filledQuantity;
+            if (directOrder.status === 'OPEN' || directOrder.status === 'PARTIAL') {
+              await this.market.cancelOrder(directOrder.id);
+            }
+          } catch (err) {
+            this.recordRejectError(symbol, accountId, err);
+            return;
+          }
+        }
+      }
+
+      if (remaining <= 0) return;
+
+      // 2. 當前價位血條（levelHealth）尚未耗盡前，鎖定在 updatedOb.lastPrice 成交，絕不提前跳價
+      const updatedOb = this.market.getOrderBook(symbol);
+      if (side === 'BUY') {
+        if (health.askRemaining > remaining) {
+          health.askRemaining -= remaining;
+          if (provider && provider.id !== accountId) {
+            try {
+              const counter = await this.market.placeOrder({
+                accountId: provider.id,
+                symbol,
+                side: 'SELL',
+                type: 'LIMIT',
+                price: updatedOb.lastPrice,
+                quantity: remaining,
+                traderTier: provider.traderTier,
+              });
+              this.recordDiag(symbol, provider.id, 'PLACED_PASSIVE');
+              try {
+                const taker = await this.market.placeOrder({
+                  accountId,
+                  symbol,
+                  side: 'BUY',
+                  type: 'LIMIT',
+                  price: updatedOb.lastPrice,
+                  quantity: remaining,
+                  traderTier,
+                });
+                this.recordDiag(symbol, accountId, 'PLACED_TAKE');
+                if (taker.status === 'OPEN' || taker.status === 'PARTIAL') await this.market.cancelOrder(taker.id);
+              } catch (takerErr) {
+                this.recordRejectError(symbol, accountId, takerErr);
+              }
+              if (counter.status === 'OPEN' || counter.status === 'PARTIAL') await this.market.cancelOrder(counter.id);
+            } catch (counterErr) {
+              this.recordRejectError(symbol, provider.id, counterErr);
+            }
+          }
+          return;
+        }
+
+        const nextAsk = Math.min(updatedOb.limitUp, TickSystem.stepUp(updatedOb.lastPrice, false));
+        const base = this.getBaseLevelHealth(symbol);
+        this.levelHealth.set(symbol, {
+          anchorPrice: nextAsk,
+          askRemaining: base,
+          bidRemaining: base,
+        });
+        try {
+          const order = await this.market.placeOrder({
+            accountId,
+            symbol,
+            side: 'BUY',
+            type: 'LIMIT',
+            price: nextAsk,
+            quantity: remaining,
+            traderTier,
+          });
+          this.recordDiag(symbol, accountId, 'PLACED_TAKE');
+          if (order.status === 'OPEN' || order.status === 'PARTIAL') {
+            await this.market.cancelOrder(order.id);
+          }
+        } catch (err) {
+          this.recordRejectError(symbol, accountId, err);
+        }
+        return;
+      } else {
+        if (health.bidRemaining > remaining) {
+          health.bidRemaining -= remaining;
+          if (provider && provider.id !== accountId) {
+            try {
+              const counter = await this.market.placeOrder({
+                accountId: provider.id,
+                symbol,
+                side: 'BUY',
+                type: 'LIMIT',
+                price: updatedOb.lastPrice,
+                quantity: remaining,
+                traderTier: provider.traderTier,
+              });
+              this.recordDiag(symbol, provider.id, 'PLACED_PASSIVE');
+              try {
+                const taker = await this.market.placeOrder({
+                  accountId,
+                  symbol,
+                  side: 'SELL',
+                  type: 'LIMIT',
+                  price: updatedOb.lastPrice,
+                  quantity: remaining,
+                  traderTier,
+                });
+                this.recordDiag(symbol, accountId, 'PLACED_TAKE');
+                if (taker.status === 'OPEN' || taker.status === 'PARTIAL') await this.market.cancelOrder(taker.id);
+              } catch (takerErr) {
+                this.recordRejectError(symbol, accountId, takerErr);
+              }
+              if (counter.status === 'OPEN' || counter.status === 'PARTIAL') await this.market.cancelOrder(counter.id);
+            } catch (counterErr) {
+              this.recordRejectError(symbol, provider.id, counterErr);
+            }
+          }
+          return;
+        }
+
+        const nextBid = Math.max(updatedOb.limitDown, TickSystem.stepDown(updatedOb.lastPrice, false));
+        const base = this.getBaseLevelHealth(symbol);
+        this.levelHealth.set(symbol, {
+          anchorPrice: nextBid,
+          askRemaining: base,
+          bidRemaining: base,
+        });
+        try {
+          const order = await this.market.placeOrder({
+            accountId,
+            symbol,
+            side: 'SELL',
+            type: 'LIMIT',
+            price: nextBid,
+            quantity: remaining,
+            traderTier,
+          });
+          this.recordDiag(symbol, accountId, 'PLACED_TAKE');
+          if (order.status === 'OPEN' || order.status === 'PARTIAL') {
+            await this.market.cancelOrder(order.id);
+          }
+        } catch (err) {
+          this.recordRejectError(symbol, accountId, err);
+        }
+        return;
+      }
+    }
+
+    try {
+      const order = await this.market.placeOrder({
+        accountId,
+        symbol,
+        side,
+        type: 'LIMIT',
+        price,
+        quantity,
+        traderTier,
+      });
+      this.recordDiag(symbol, accountId, 'PLACED_TAKE');
+      if (order.status === 'OPEN' || order.status === 'PARTIAL') {
+        await this.market.cancelOrder(order.id);
+      }
+    } catch (err) {
+      this.recordRejectError(symbol, accountId, err);
+    }
+  }
+}

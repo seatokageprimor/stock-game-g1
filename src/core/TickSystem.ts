@@ -1,5 +1,6 @@
 export class TickSystem {
-  static getTickSize(price: number): number {
+  static getTickSize(price: number, isFutures = false): number {
+    if (isFutures) return 1;
     if (price < 10) return 0.01;
     if (price < 50) return 0.05;
     if (price < 100) return 0.1;
@@ -13,28 +14,81 @@ export class TickSystem {
   }
 
   /**
-   * 計算當日漲停價（無迴圈：直接依目標價級距無條件捨去）
+   * 將任意價格對齊到所屬級距的合法跳動單位（期貨固定對齊整數 1 點；現貨依台股級距對齊）
    */
-  static calcLimitUp(refPrice: number): number {
-    const rawMaxCents = Math.floor(Math.round(refPrice * 110));
-    const rawMax = rawMaxCents / 100;
-    const tickCents = Math.round(this.getTickSize(rawMax) * 100);
-    return Math.floor(rawMaxCents / tickCents) * tickCents / 100;
+  static snapPrice(price: number, isFutures = false): number {
+    if (isFutures) {
+      return Math.max(1, Math.round(price));
+    }
+    const safePrice = Math.max(0.01, this.roundPrice(price));
+    const tickCents = Math.round(this.getTickSize(safePrice, false) * 100);
+    const priceCents = Math.round(safePrice * 100);
+    return (Math.round(priceCents / tickCents) * tickCents) / 100;
   }
 
   /**
-   * 計算當日跌停價（無迴圈：直接依目標價級距無條件進位）
+   * 往上跳一檔（自動處理跨級距）
    */
-  static calcLimitDown(refPrice: number): number {
-    const rawMinCents = Math.ceil(Math.round(refPrice * 90));
-    const rawMin = rawMinCents / 100;
-    const tickCents = Math.round(this.getTickSize(rawMin) * 100);
-    return Math.ceil(rawMinCents / tickCents) * tickCents / 100;
+  static stepUp(price: number, isFutures = false): number {
+    const snapped = this.snapPrice(price, isFutures);
+    if (isFutures) return snapped + 1;
+    const upTick = this.getTickSize(snapped, false);
+    return this.snapPrice(snapped + upTick, false);
   }
 
-  static isValidPrice(price: number, limitUp: number, limitDown: number): boolean {
+  /**
+   * 往下退一檔（自動處理跨級距：如 50.0 -> 49.95、100.0 -> 99.9；期貨直接 -1 點）
+   */
+  static stepDown(price: number, isFutures = false): number {
+    const snapped = this.snapPrice(price, isFutures);
+    if (isFutures) return Math.max(1, snapped - 1);
+    const downTick =
+      snapped <= 10
+        ? 0.01
+        : snapped <= 50
+          ? 0.05
+          : snapped <= 100
+            ? 0.1
+            : snapped <= 500
+              ? 0.5
+              : snapped <= 1000
+                ? 1
+                : 5;
+    return this.snapPrice(snapped - downTick, false);
+  }
+
+  /**
+   * 計算當日漲停價
+   */
+  static calcLimitUp(refPrice: number, isFutures = false): number {
+    if (isFutures) {
+      return Math.floor(refPrice * 1.1);
+    }
+    const rawMaxCents = Math.floor(Math.round(refPrice * 110));
+    const rawMax = rawMaxCents / 100;
+    const tickCents = Math.round(this.getTickSize(rawMax, false) * 100);
+    return (Math.floor(rawMaxCents / tickCents) * tickCents) / 100;
+  }
+
+  /**
+   * 計算當日跌停價
+   */
+  static calcLimitDown(refPrice: number, isFutures = false): number {
+    if (isFutures) {
+      return Math.ceil(refPrice * 0.9);
+    }
+    const rawMinCents = Math.ceil(Math.round(refPrice * 90));
+    const rawMin = rawMinCents / 100;
+    const tickCents = Math.round(this.getTickSize(rawMin, false) * 100);
+    return (Math.ceil(rawMinCents / tickCents) * tickCents) / 100;
+  }
+
+  static isValidPrice(price: number, limitUp: number, limitDown: number, isFutures = false): boolean {
     if (price < limitDown || price > limitUp) return false;
-    const tick = this.getTickSize(price);
+    if (isFutures) {
+      return Number.isInteger(Math.round(price * 100) / 100);
+    }
+    const tick = this.getTickSize(price, false);
     const priceInCents = Math.round(price * 100);
     const tickInCents = Math.round(tick * 100);
     return priceInCents % tickInCents === 0;

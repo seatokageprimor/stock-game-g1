@@ -1,132 +1,645 @@
-import type { Order, OrderBookSnapshot, OrderSide, OrderType, Trade } from '../types/market';import { OrderBook } from './OrderBook';
+import type {
+  CallAuctionQuote,
+  Order,
+  OrderBookLevel,
+  OrderBookSnapshot,
+  OrderSide,
+  OrderType,
+  TraderTier,
+  Trade,
+} from '../types/market';
 import { TickSystem } from './TickSystem';
 
-export type TradeListener = (trade: Trade, buyOrder: Order, sellOrder: Order) => void;
+type TradeListener = (trade: Trade, buyOrder: Order, sellOrder: Order) => void;
+type StopTriggerValidator = (order: Order) => boolean;
+
+export interface SubmitOrderInput {
+  accountId: string;
+  side: OrderSide;
+  type: OrderType;
+  price?: number;
+  quantity: number;
+  timestamp?: number;
+  traderTier?: TraderTier;
+  displayQuantity?: number;
+  isPostOnly?: boolean;
+}
 
 export class MatchingEngine {
-  private orderBook = new OrderBook();
+  readonly symbol: string;
+  readonly isFutures: boolean;
+  private bids: Order[] = [];
+  private asks: Order[] = [];
+  private stopOrders: Order[] = [];
+  private trades: Trade[] = [];
+  private listeners: TradeListener[] = [];
+  private stopValidator?: StopTriggerValidator;
+  private refPrice: number;
   private lastPrice: number;
   private limitUp: number;
   private limitDown: number;
-  private orderSeq = 0;
-  private tradeSeq = 0;
-  private trades: Trade[] = [];
-  private listeners: TradeListener[] = [];
+  private seq = 0;
+  private callAuctionMode = false;
+  private lastSimulatedQuote: CallAuctionQuote | null = null;
 
-  constructor(refPrice: number) {
-    this.lastPrice = refPrice;
-    this.limitUp = TickSystem.calcLimitUp(refPrice);
-    this.limitDown = TickSystem.calcLimitDown(refPrice);
+  constructor(symbol: string, refPrice: number, currentLastPrice?: number, isFutures = false) {
+    this.symbol = symbol;
+    this.isFutures = isFutures;
+    const safeRef = Number.isFinite(refPrice) && refPrice > 0 ? refPrice : 100;
+    this.refPrice = safeRef;
+    this.lastPrice =
+      currentLastPrice !== undefined && Number.isFinite(currentLastPrice) && currentLastPrice > 0
+        ? currentLastPrice
+        : safeRef;
+    this.limitUp = TickSystem.calcLimitUp(safeRef, this.isFutures);
+    this.limitDown = TickSystem.calcLimitDown(safeRef, this.isFutures);
+  }
+
+  getRefPrice(): number {
+    return this.refPrice;
+  }
+
+  setCallAuctionMode(enabled: boolean): void {
+    this.callAuctionMode = enabled;
+    if (!enabled) {
+      this.lastSimulatedQuote = null;
+    }
+  }
+
+  isCallAuctionMode(): boolean {
+    return this.callAuctionMode;
   }
 
   onTrade(listener: TradeListener): void {
     this.listeners.push(listener);
   }
 
-  submitOrder(
-    side: OrderSide,
-    type: OrderType,
-    price: number,
-    quantity: number,
-    timestamp = Date.now(),
-    isBot = false
-  ): Order {
-    if (quantity <= 0 || !Number.isInteger(quantity)) {
-      throw new Error('委託張數必須為正整數');
+  setStopTriggerValidator(validator: StopTriggerValidator): void {
+    this.stopValidator = validator;
+  }
+
+  simulateCallAuction(): CallAuctionQuote | null {
+    if (this.bids.length === 0 || this.asks.length === 0) return null;
+
+    const candidatePrices = new Set<number>([this.lastPrice, this.refPrice]);
+    for (const o of this.bids) {
+      if (o.price !== undefined) candidatePrices.add(o.price);
     }
-    if (type === 'LIMIT' && !TickSystem.isValidPrice(price, this.limitUp, this.limitDown)) {
-      throw new Error(`委託價格 ${price} 不符合跳動單位或超出漲跌停範圍 (${this.limitDown} ~ ${this.limitUp})`);
+    for (const o of this.asks) {
+      if (o.price !== undefined) candidatePrices.add(o.price);
     }
 
-    const order: Order = {
-      id: `ORD-${++this.orderSeq}`,
+    let bestPrice = this.lastPrice;
+    let maxMatchedVol = 0;
+    let minImbalance = Infinity;
+    let minDiffFromLast = Infinity;
+
+    for (const p of candidatePrices) {
+      if (p < this.limitDown || p > this.limitUp) continue;
+
+      let cumBid = 0;
+      for (const b of this.bids) {
+        const rem = b.quantity - b.filledQuantity;
+        if (rem > 0 && (b.type === 'MARKET' || b.price! >= p)) {
+          cumBid += rem;
+        }
+      }
+
+      let cumAsk = 0;
+      for (const a of this.asks) {
+        const rem = a.quantity - a.filledQuantity;
+        if (rem > 0 && (a.type === 'MARKET' || a.price! <= p)) {
+          cumAsk += rem;
+        }
+      }
+
+      const matched = Math.min(cumBid, cumAsk);
+      if (matched <= 0) continue;
+
+      const imbalance = Math.abs(cumBid - cumAsk);
+      const diffFromLast = Math.abs(p - this.lastPrice);
+
+      if (
+        matched > maxMatchedVol ||
+        (matched === maxMatchedVol && imbalance < minImbalance) ||
+        (matched === maxMatchedVol && imbalance === minImbalance && diffFromLast < minDiffFromLast)
+      ) {
+        maxMatchedVol = matched;
+        minImbalance = imbalance;
+        minDiffFromLast = diffFromLast;
+        bestPrice = p;
+      }
+    }
+
+    if (maxMatchedVol <= 0) return null;
+    const quote = { price: bestPrice, volume: maxMatchedVol };
+    this.lastSimulatedQuote = quote;
+    return quote;
+  }
+
+  executeCallAuction(timestamp = Date.now()): Trade[] {
+    const quote = this.simulateCallAuction();
+    this.callAuctionMode = false;
+    this.lastSimulatedQuote = null;
+
+    if (!quote || quote.volume <= 0) {
+      return [];
+    }
+
+    const clearingPrice = quote.price;
+    const executedTrades: Trade[] = [];
+    let guard = 0;
+
+    while (this.bids.length > 0 && this.asks.length > 0 && guard++ < 1000) {
+      const bestBid = this.bids[0];
+      const bestAsk = this.asks[0];
+
+      const bidEligible = bestBid.type === 'MARKET' || bestBid.price! >= clearingPrice;
+      const askEligible = bestAsk.type === 'MARKET' || bestAsk.price! <= clearingPrice;
+      if (!bidEligible || !askEligible) break;
+
+      const snapBid = bestBid.price;
+      const snapAsk = bestAsk.price;
+      const bidRem = bestBid.quantity - bestBid.filledQuantity;
+      const askRem = bestAsk.quantity - bestAsk.filledQuantity;
+      const tradeQty = Math.min(bidRem, askRem);
+
+      if (tradeQty <= 0) break;
+
+      bestBid.filledQuantity += tradeQty;
+      bestAsk.filledQuantity += tradeQty;
+      bestBid.status = bestBid.filledQuantity >= bestBid.quantity ? 'FILLED' : 'PARTIAL';
+      bestAsk.status = bestAsk.filledQuantity >= bestAsk.quantity ? 'FILLED' : 'PARTIAL';
+
+      const makerId = bestBid.timestamp <= bestAsk.timestamp ? bestBid.id : bestAsk.id;
+      const aggressor: OrderSide = clearingPrice >= this.lastPrice ? 'BUY' : 'SELL';
+
+      const trade = this.recordTrade(
+        clearingPrice,
+        tradeQty,
+        timestamp,
+        bestBid,
+        bestAsk,
+        makerId,
+        snapBid,
+        snapAsk,
+        aggressor
+      );
+      executedTrades.push(trade);
+
+      if (bestBid.filledQuantity >= bestBid.quantity) {
+        this.bids.shift();
+      } else if (bestBid.type === 'ICEBERG' && bestBid.displayQuantity !== undefined) {
+        const rem = bestBid.quantity - bestBid.filledQuantity;
+        bestBid.peakRemaining = Math.min(rem, bestBid.displayQuantity);
+      }
+
+      if (bestAsk.filledQuantity >= bestAsk.quantity) {
+        this.asks.shift();
+      } else if (bestAsk.type === 'ICEBERG' && bestAsk.displayQuantity !== undefined) {
+        const rem = bestAsk.quantity - bestAsk.filledQuantity;
+        bestAsk.peakRemaining = Math.min(rem, bestAsk.displayQuantity);
+      }
+    }
+
+    this.evaluateStopOrders(timestamp);
+    return executedTrades;
+  }
+
+  startNewTradingDay(): { refPrice: number; limitUp: number; limitDown: number } {
+    for (const o of [...this.bids, ...this.asks, ...this.stopOrders]) {
+      o.status = 'CANCELED';
+    }
+    this.bids = [];
+    this.asks = [];
+    this.stopOrders = [];
+    this.trades = [];
+    this.lastSimulatedQuote = null;
+
+    const nextRef = TickSystem.snapPrice(this.lastPrice, this.isFutures);
+    this.refPrice = nextRef;
+    this.lastPrice = nextRef;
+    this.limitUp = TickSystem.calcLimitUp(nextRef, this.isFutures);
+    this.limitDown = TickSystem.calcLimitDown(nextRef, this.isFutures);
+
+    return {
+      refPrice: this.refPrice,
+      limitUp: this.limitUp,
+      limitDown: this.limitDown,
+    };
+  }
+
+  restoreOrders(savedOrders: Order[]): void {
+    for (const raw of savedOrders) {
+      const o: Order = structuredClone(raw);
+      if (o.quantity - o.filledQuantity <= 0) continue;
+
+      if (o.type === 'STOP') {
+        this.stopOrders.push(o);
+      } else if (o.side === 'BUY') {
+        this.bids.push(o);
+      } else {
+        this.asks.push(o);
+      }
+    }
+    this.sortBids();
+    this.sortAsks();
+  }
+
+  submitOrder(input: SubmitOrderInput): Order {
+    const {
+      accountId,
       side,
       type,
-      price: type === 'MARKET' ? 0 : price,
+      price,
       quantity,
-      remainingQty: quantity,
+      timestamp = Date.now(),
+      traderTier = 'RETAIL',
+      displayQuantity,
+      isPostOnly = false,
+    } = input;
+
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      throw new Error('委託數量無效');
+    }
+
+    if (type !== 'MARKET') {
+      if (
+        price === undefined ||
+        !Number.isFinite(price) ||
+        !TickSystem.isValidPrice(price, this.limitUp, this.limitDown, this.isFutures)
+      ) {
+        throw new Error(`委託價格 ${price} 超出漲跌停或不符合跳動單位`);
+      }
+    }
+
+    const resolvedDisplayQty =
+      type === 'ICEBERG'
+        ? Math.max(1, Math.min(quantity, displayQuantity ?? Math.ceil(quantity / 4)))
+        : undefined;
+
+    const effectivePrice =
+      type === 'MARKET'
+        ? side === 'BUY'
+          ? this.limitUp
+          : this.limitDown
+        : price;
+
+    const order: Order = {
+      id: `ord_${this.symbol}_${++this.seq}_${timestamp}`,
+      accountId,
+      symbol: this.symbol,
+      side,
+      type,
+      price: effectivePrice,
+      quantity,
+      filledQuantity: 0,
+      status: 'OPEN',
       timestamp,
-      isBot,
+      traderTier,
+      displayQuantity: resolvedDisplayQty,
+      peakRemaining: resolvedDisplayQty,
+      isPostOnly,
     };
 
-    if (side === 'BUY') {
-      this.matchBuyOrder(order, timestamp);
-    } else {
-      this.matchSellOrder(order, timestamp);
+    if (this.callAuctionMode) {
+      if (type === 'STOP') {
+        this.stopOrders.push(order);
+        return order;
+      }
+      if (order.isPostOnly && this.wouldCrossBook(order)) {
+        order.status = 'CANCELED';
+        return order;
+      }
+      if (order.side === 'BUY') {
+        this.bids.push(order);
+        this.sortBids();
+      } else {
+        this.asks.push(order);
+        this.sortAsks();
+      }
+      return order;
     }
 
-    this.orderBook.pruneFilled();
+    if (type === 'STOP') {
+      const stopPrice = price!;
+      const alreadyTriggered =
+        (side === 'BUY' && this.lastPrice >= stopPrice) ||
+        (side === 'SELL' && this.lastPrice <= stopPrice);
 
-    // 限價單若還有剩餘張數則掛入委託簿；市價單未完全成交則直接取消剩餘部分
-    if (order.remainingQty > 0 && order.type === 'LIMIT') {
-      this.orderBook.addOrder(order);
+      if (!alreadyTriggered) {
+        this.stopOrders.push(order);
+        return order;
+      }
+      if (this.stopValidator && !this.stopValidator(order)) {
+        order.status = 'CANCELED';
+        return order;
+      }
+      order.type = 'MARKET';
+      order.price = side === 'BUY' ? this.limitUp : this.limitDown;
     }
 
+    if (order.isPostOnly && (order.type === 'LIMIT' || order.type === 'ICEBERG')) {
+      if (this.wouldCrossBook(order)) {
+        order.status = 'CANCELED';
+        return order;
+      }
+    }
+
+    this.processOrder(order, timestamp);
     return order;
   }
 
   cancelOrder(orderId: string): boolean {
-    return this.orderBook.removeOrder(orderId);
+    const cancelFrom = (list: Order[]): boolean => {
+      const idx = list.findIndex((o) => o.id === orderId);
+      if (idx !== -1) {
+        list[idx].status = 'CANCELED';
+        list.splice(idx, 1);
+        return true;
+      }
+      return false;
+    };
+
+    return cancelFrom(this.bids) || cancelFrom(this.asks) || cancelFrom(this.stopOrders);
   }
 
-  getOrderBookSnapshot(): OrderBookSnapshot {
-    return this.orderBook.getSnapshot(this.lastPrice, this.limitUp, this.limitDown);
+  getOrderBookSnapshot(depth = 5): OrderBookSnapshot {
+    const bids = this.aggregateLevels(this.bids, depth);
+    const asks = this.aggregateLevels(this.asks, depth);
+    const bestBid = bids[0]?.price ?? this.lastPrice;
+    const bestAsk = asks[0]?.price ?? this.lastPrice;
+    const spread = bids.length > 0 && asks.length > 0 ? TickSystem.roundPrice(bestAsk - bestBid) : 0;
+    const midPrice =
+      bids.length > 0 && asks.length > 0
+        ? TickSystem.roundPrice((bestBid + bestAsk) / 2)
+        : this.lastPrice;
+
+    let simQuote: CallAuctionQuote | null = null;
+    if (this.callAuctionMode) {
+      simQuote =
+        this.simulateCallAuction() ??
+        (this.lastSimulatedQuote
+          ? { price: this.lastSimulatedQuote.price, volume: 0 }
+          : null);
+    }
+
+    return {
+      symbol: this.symbol,
+      timestamp: Date.now(),
+      bids,
+      asks,
+      lastPrice: this.lastPrice,
+      limitUp: this.limitUp,
+      limitDown: this.limitDown,
+      spread,
+      midPrice,
+      isSimulated: this.callAuctionMode,
+      simulatedPrice: simQuote?.price,
+      simulatedVolume: simQuote?.volume,
+    };
   }
 
-  getOpenOrders(includeBot = false): Order[] {
-    return this.orderBook.getOpenOrders(includeBot);
+  getOpenOrders(accountId?: string): Order[] {
+    const all = [...this.bids, ...this.asks, ...this.stopOrders].filter(
+      (o) => o.quantity - o.filledQuantity > 0 && (o.status === 'OPEN' || o.status === 'PARTIAL')
+    );
+    return accountId ? all.filter((o) => o.accountId === accountId) : all;
   }
 
-  getRecentTrades(limit = 50): Trade[] {
+  getRecentTrades(limit = 30): Trade[] {
     return this.trades.slice(-limit);
   }
 
+  private wouldCrossBook(order: Order): boolean {
+    if (order.price === undefined) return true;
+    if (order.side === 'BUY') {
+      return this.asks.length > 0 && order.price >= this.asks[0].price!;
+    }
+    return this.bids.length > 0 && order.price <= this.bids[0].price!;
+  }
+
+  private processOrder(order: Order, timestamp: number): void {
+    if (order.side === 'BUY') {
+      this.matchBuyOrder(order, timestamp);
+      const rem = order.quantity - order.filledQuantity;
+      if (rem > 0 && (order.type === 'LIMIT' || order.type === 'ICEBERG' || order.type === 'MARKET')) {
+        if (order.type === 'ICEBERG' && order.displayQuantity !== undefined) {
+          order.peakRemaining = Math.min(rem, order.displayQuantity);
+        }
+        this.bids.push(order);
+        this.sortBids();
+      }
+    } else {
+      this.matchSellOrder(order, timestamp);
+      const rem = order.quantity - order.filledQuantity;
+      if (rem > 0 && (order.type === 'LIMIT' || order.type === 'ICEBERG' || order.type === 'MARKET')) {
+        if (order.type === 'ICEBERG' && order.displayQuantity !== undefined) {
+          order.peakRemaining = Math.min(rem, order.displayQuantity);
+        }
+        this.asks.push(order);
+        this.sortAsks();
+      }
+    }
+
+    this.evaluateStopOrders(timestamp);
+  }
+
+  private sortBids(): void {
+    this.bids.sort((a, b) => {
+      if (b.price! !== a.price!) return b.price! - a.price!;
+      const aMkt = a.type === 'MARKET' ? 0 : 1;
+      const bMkt = b.type === 'MARKET' ? 0 : 1;
+      if (aMkt !== bMkt) return aMkt - bMkt;
+      return a.timestamp - b.timestamp;
+    });
+  }
+
+  private sortAsks(): void {
+    this.asks.sort((a, b) => {
+      if (a.price! !== b.price!) return a.price! - b.price!;
+      const aMkt = a.type === 'MARKET' ? 0 : 1;
+      const bMkt = b.type === 'MARKET' ? 0 : 1;
+      if (aMkt !== bMkt) return aMkt - bMkt;
+      return a.timestamp - b.timestamp;
+    });
+  }
+
   private matchBuyOrder(buyOrder: Order, timestamp: number): void {
-    while (buyOrder.remainingQty > 0) {
-      const bestAsk = this.orderBook.getBestAsk();
-      if (!bestAsk) break;
-      if (buyOrder.type === 'LIMIT' && buyOrder.price < bestAsk.price) break;
+    let guard = 0;
+    while (buyOrder.filledQuantity < buyOrder.quantity && this.asks.length > 0 && guard++ < 500) {
+      const bestAsk = this.asks[0];
+      if (buyOrder.type !== 'MARKET' && buyOrder.price! < bestAsk.price!) break;
 
-      const fillQty = Math.min(buyOrder.remainingQty, bestAsk.remainingQty);
-      const fillPrice = bestAsk.price; // 掛單方價格成交
+      const snapBid = this.bids[0]?.price;
+      const snapAsk = bestAsk.price;
 
-      buyOrder.remainingQty -= fillQty;
-      bestAsk.remainingQty -= fillQty;
-      this.lastPrice = fillPrice;
+      const buyRem = buyOrder.quantity - buyOrder.filledQuantity;
+      const askRem = bestAsk.quantity - bestAsk.filledQuantity;
+      const availableSlice =
+        bestAsk.type === 'ICEBERG' && bestAsk.peakRemaining !== undefined
+          ? Math.min(askRem, bestAsk.peakRemaining)
+          : askRem;
 
-      this.recordTrade(fillPrice, fillQty, buyOrder, bestAsk, timestamp);
+      const tradeQty = Math.min(buyRem, availableSlice);
+
+      buyOrder.filledQuantity += tradeQty;
+      bestAsk.filledQuantity += tradeQty;
+
+      buyOrder.status = buyOrder.filledQuantity >= buyOrder.quantity ? 'FILLED' : 'PARTIAL';
+      bestAsk.status = bestAsk.filledQuantity >= bestAsk.quantity ? 'FILLED' : 'PARTIAL';
+
+      this.recordTrade(bestAsk.price!, tradeQty, timestamp, buyOrder, bestAsk, bestAsk.id, snapBid, snapAsk, 'BUY');
+
+      if (bestAsk.filledQuantity >= bestAsk.quantity) {
+        this.asks.shift();
+      } else if (bestAsk.type === 'ICEBERG' && bestAsk.peakRemaining !== undefined) {
+        bestAsk.peakRemaining -= tradeQty;
+        if (bestAsk.peakRemaining <= 0) {
+          const newRem = bestAsk.quantity - bestAsk.filledQuantity;
+          bestAsk.peakRemaining = Math.min(newRem, bestAsk.displayQuantity ?? newRem);
+          bestAsk.timestamp = timestamp + 0.001 * this.seq;
+          this.sortAsks();
+        }
+      }
     }
   }
 
   private matchSellOrder(sellOrder: Order, timestamp: number): void {
-    while (sellOrder.remainingQty > 0) {
-      const bestBid = this.orderBook.getBestBid();
-      if (!bestBid) break;
-      if (sellOrder.type === 'LIMIT' && sellOrder.price > bestBid.price) break;
+    let guard = 0;
+    while (sellOrder.filledQuantity < sellOrder.quantity && this.bids.length > 0 && guard++ < 500) {
+      const bestBid = this.bids[0];
+      if (sellOrder.type !== 'MARKET' && sellOrder.price! > bestBid.price!) break;
 
-      const fillQty = Math.min(sellOrder.remainingQty, bestBid.remainingQty);
-      const fillPrice = bestBid.price; // 掛單方價格成交
+      const snapBid = bestBid.price;
+      const snapAsk = this.asks[0]?.price;
 
-      sellOrder.remainingQty -= fillQty;
-      bestBid.remainingQty -= fillQty;
-      this.lastPrice = fillPrice;
+      const sellRem = sellOrder.quantity - sellOrder.filledQuantity;
+      const bidRem = bestBid.quantity - bestBid.filledQuantity;
+      const availableSlice =
+        bestBid.type === 'ICEBERG' && bestBid.peakRemaining !== undefined
+          ? Math.min(bidRem, bestBid.peakRemaining)
+          : bidRem;
 
-      this.recordTrade(fillPrice, fillQty, bestBid, sellOrder, timestamp);
+      const tradeQty = Math.min(sellRem, availableSlice);
+
+      sellOrder.filledQuantity += tradeQty;
+      bestBid.filledQuantity += tradeQty;
+
+      sellOrder.status = sellOrder.filledQuantity >= sellOrder.quantity ? 'FILLED' : 'PARTIAL';
+      bestBid.status = bestBid.filledQuantity >= bestBid.quantity ? 'FILLED' : 'PARTIAL';
+
+      this.recordTrade(bestBid.price!, tradeQty, timestamp, bestBid, sellOrder, bestBid.id, snapBid, snapAsk, 'SELL');
+
+      if (bestBid.filledQuantity >= bestBid.quantity) {
+        this.bids.shift();
+      } else if (bestBid.type === 'ICEBERG' && bestBid.peakRemaining !== undefined) {
+        bestBid.peakRemaining -= tradeQty;
+        if (bestBid.peakRemaining <= 0) {
+          const newRem = bestBid.quantity - bestBid.filledQuantity;
+          bestBid.peakRemaining = Math.min(newRem, bestBid.displayQuantity ?? newRem);
+          bestBid.timestamp = timestamp + 0.001 * this.seq;
+          this.sortBids();
+        }
+      }
     }
   }
 
-  private recordTrade(price: number, quantity: number, buyOrder: Order, sellOrder: Order, timestamp: number): void {
+  private evaluateStopOrders(timestamp: number): void {
+    const triggered: Order[] = [];
+    this.stopOrders = this.stopOrders.filter((stopOrder) => {
+      const stopPrice = stopOrder.price!;
+      const hit =
+        (stopOrder.side === 'BUY' && this.lastPrice >= stopPrice) ||
+        (stopOrder.side === 'SELL' && this.lastPrice <= stopPrice);
+      if (hit) {
+        triggered.push(stopOrder);
+        return false;
+      }
+      return true;
+    });
+
+    for (const order of triggered) {
+      if (this.stopValidator && !this.stopValidator(order)) {
+        order.status = 'CANCELED';
+        continue;
+      }
+      order.type = 'MARKET';
+      order.price = order.side === 'BUY' ? this.limitUp : this.limitDown;
+      this.processOrder(order, timestamp);
+    }
+  }
+
+  private recordTrade(
+    price: number,
+    quantity: number,
+    timestamp: number,
+    buyOrder: Order,
+    sellOrder: Order,
+    makerOrderId: string,
+    bestBid?: number,
+    bestAsk?: number,
+    aggressorSide?: OrderSide
+  ): Trade {
+    this.lastPrice = price;
     const trade: Trade = {
-      id: `TRD-${++this.tradeSeq}`,
+      id: `trd_${this.symbol}_${++this.seq}_${timestamp}`,
+      symbol: this.symbol,
       price,
       quantity,
+      bestBid,
+      bestAsk,
+      aggressorSide,
       buyerOrderId: buyOrder.id,
       sellerOrderId: sellOrder.id,
+      buyerAccountId: buyOrder.accountId,
+      sellerAccountId: sellOrder.accountId,
+      makerOrderId,
       timestamp,
     };
+
     this.trades.push(trade);
+    if (this.trades.length > 200) {
+      this.trades.shift();
+    }
+
     for (const listener of this.listeners) {
       listener(trade, buyOrder, sellOrder);
     }
+    return trade;
+  }
+
+  private aggregateLevels(orders: Order[], depth: number): OrderBookLevel[] {
+    const map = new Map<string, OrderBookLevel>();
+
+    for (const o of orders) {
+      const rem = o.quantity - o.filledQuantity;
+      if (rem <= 0 || o.price === undefined) continue;
+
+      const visible =
+        o.type === 'ICEBERG' && o.peakRemaining !== undefined
+          ? Math.min(rem, o.peakRemaining)
+          : rem;
+
+      const isMarketTier = o.type === 'MARKET';
+      const key = `${o.price}_${isMarketTier ? 'MKT' : 'LMT'}`;
+
+      const existing = map.get(key);
+      if (existing) {
+        existing.quantity += rem;
+        existing.visibleQuantity += visible;
+        existing.orderCount += 1;
+      } else if (map.size < depth) {
+        map.set(key, {
+          price: o.price,
+          quantity: rem,
+          visibleQuantity: visible,
+          orderCount: 1,
+          isMarket: isMarketTier,
+        });
+      }
+    }
+
+    return Array.from(map.values());
   }
 }

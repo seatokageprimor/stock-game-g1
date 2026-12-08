@@ -1,0 +1,177 @@
+import type { SectorId } from '../types/market';
+
+export interface MacroNewsTemplate {
+  type: 'HIKE' | 'CUT' | 'HOLD';
+  headline: string;
+  financeImpactPct: number;
+  techImpactPct: number;
+  shippingImpactPct: number;
+  sentiment: number;
+}
+
+export interface SectorNewsTemplate {
+  sector: SectorId;
+  headline: string;
+  impactPct: number;
+  sentiment: number;
+}
+
+export interface StockFlashNewsTemplate {
+  symbol: string;
+  headline: string;
+  impactPct: number;
+  sentiment: number;
+}
+
+export const MACRO_RATE_TEMPLATES: MacroNewsTemplate[] = [
+  {
+    type: 'HIKE',
+    headline: '【央行決議】通膨黏性仍在！央行意外宣布升息半碼，金融利差擴大、高估值科技股承壓',
+    financeImpactPct: 0.06,
+    techImpactPct: -0.045,
+    shippingImpactPct: -0.02,
+    sentiment: -0.35,
+  },
+  {
+    type: 'CUT',
+    headline: '【央行決議】資金活水來了！央行宣布降息一碼刺激景氣，半導體與 AI 成長股估值全面調升',
+    financeImpactPct: -0.025,
+    techImpactPct: 0.065,
+    shippingImpactPct: 0.03,
+    sentiment: 0.55,
+  },
+  {
+    type: 'HOLD',
+    headline: '【央行決議】利率連莊按兵不動，央行重申維持市場流動性穩定，各板塊回歸基本面表現',
+    financeImpactPct: 0.005,
+    techImpactPct: 0.005,
+    shippingImpactPct: 0,
+    sentiment: 0.05,
+  },
+];
+
+export const SECTOR_NEWS_TEMPLATES: SectorNewsTemplate[] = [
+  {
+    sector: 'SEMI',
+    headline: '【產業快訊】全球晶圓代工產能利用率突破 95%，北美雲端巨頭追加明年先進製程訂單',
+    impactPct: 0.085,
+    sentiment: 0.65,
+  },
+  {
+    sector: 'SEMI',
+    headline: '【產業快訊】成熟製程報價傳出鬆動，外資報告下修半導體供應鏈短線庫存去化速度',
+    impactPct: -0.075,
+    sentiment: -0.6,
+  },
+  {
+    sector: 'AI_HW',
+    headline: '【產業快訊】新一代 AI 伺服器機櫃放量出貨，ODM 廠單月營收看增雙位數',
+    impactPct: 0.09,
+    sentiment: 0.7,
+  },
+  {
+    sector: 'AI_HW',
+    headline: '【產業快訊】關鍵散熱與電源模組缺料，AI 伺服器組裝廠本季出貨時程恐遞延',
+    impactPct: -0.08,
+    sentiment: -0.65,
+  },
+  {
+    sector: 'IC_DESIGN',
+    headline: '【產業快訊】邊緣 AI 旗艦手機晶片大賣，IC 設計大廠獲品牌廠緊急追單',
+    impactPct: 0.085,
+    sentiment: 0.65,
+  },
+  {
+    sector: 'FINANCE',
+    headline: '【產業快訊】金控雙雄前月獲利創同期新高，外資連日大買金融股防禦避險',
+    impactPct: 0.065,
+    sentiment: 0.55,
+  },
+  {
+    sector: 'SHIPPING',
+    headline: '【產業快訊】紅海航線繞道加劇、歐美線運價單週暴漲 18%，貨櫃航商迎搶艙潮',
+    impactPct: 0.11,
+    sentiment: 0.75,
+  },
+  {
+    sector: 'SHIPPING',
+    headline: '【產業快訊】國際貨櫃運價指數連三週走跌，市場擔憂下半年新船交付潮壓抑運價',
+    impactPct: -0.095,
+    sentiment: -0.7,
+  },
+  {
+    sector: 'PHARMA',
+    headline: '【產業快訊】生技醫療展登場，多項孤兒藥與細胞治療授權案進入最終談判階段',
+    impactPct: 0.095,
+    sentiment: 0.7,
+  },
+];
+
+export const STOCK_FLASH_TEMPLATES: StockFlashNewsTemplate[] = [
+  {
+    symbol: '1001',
+    headline: '【突發快訊】1001 晶圓加工製造 2 奈米試產良率大幅超前，調升全年資本支出與毛利率展望！',
+    impactPct: 0.13,
+    sentiment: 0.85,
+  },
+  {
+    symbol: '1001',
+    headline: '【突發快訊】1001 晶圓加工製造廠區遇短暫電力壓降，公司澄清對全年財測影響有限',
+    impactPct: -0.11,
+    sentiment: -0.8,
+  },
+  {
+    symbol: '1002',
+    headline: '【突發快訊】1002 台灣金控宣布提高現金股利配發率，殖利率躍居金控之冠！',
+    impactPct: 0.11,
+    sentiment: 0.8,
+  },
+  {
+    symbol: '1003',
+    headline: '【突發快訊】1003 台灣海運締結超級長約大單，法人急調升全年獲利預估！',
+    impactPct: 0.16,
+    sentiment: 0.88,
+  },
+  {
+    symbol: '1003',
+    headline: '【突發快訊】1003 台灣海運遭國際航商發動價格戰搶市，短線運價承壓',
+    impactPct: -0.14,
+    sentiment: -0.82,
+  },
+  {
+    symbol: '1004',
+    headline: '【突發快訊】1004 緯創智算奪下美系雲端大廠獨家 GPU 基板大單，產能全線滿載！',
+    impactPct: 0.15,
+    sentiment: 0.85,
+  },
+  {
+    symbol: '1004',
+    headline: '【突發快訊】1004 緯創智算傳出遭競爭對手分食部分舊款機櫃訂單，外資調降評等',
+    impactPct: -0.13,
+    sentiment: -0.8,
+  },
+  {
+    symbol: '1005',
+    headline: '【突發快訊】1005 晶華藥科罕見血液疾病新藥獲海外藥監局核准擴大適應症上市！',
+    impactPct: 0.22,
+    sentiment: 0.95,
+  },
+  {
+    symbol: '1005',
+    headline: '【突發快訊】1005 晶華藥科海外三期臨床數據延後公布，市場恐慌性賣壓湧現',
+    impactPct: -0.2,
+    sentiment: -0.92,
+  },
+  {
+    symbol: '1006',
+    headline: '【突發快訊】1006 英偉創發表次世代車用與 AI 運算晶片，獲國際車廠導入！',
+    impactPct: 0.14,
+    sentiment: 0.85,
+  },
+  {
+    symbol: '1006',
+    headline: '【突發快訊】1006 英偉創遭美系競爭對手降價搶單，市場擔憂旗艦晶片毛利率受壓',
+    impactPct: -0.12,
+    sentiment: -0.8,
+  },
+];

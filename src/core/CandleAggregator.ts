@@ -1,42 +1,135 @@
-import type { Candle, Trade } from '../types/market';
+import type { Candle, CandleTimeframe, IntradayPoint, Trade } from '../types/market';
 
 export class CandleAggregator {
-  private candles: Candle[] = [];
-  private readonly intervalMs: number;
+  private series: Record<CandleTimeframe, Candle[]> = {
+    '1m': [],
+    '5m': [],
+    '1D': [],
+    '1M': [],
+  };
+
+  // 當日分時走勢明細（09:00 ~ 13:00 共 240 分鐘，隨交易日重置）
+  private intradayPoints: IntradayPoint[] = [];
+  private dayTotalTurnover = 0;
+  private dayTotalVolume = 0;
+
+  static readonly TRADING_MINUTES_PER_DAY = 240; // 09:00 ~ 13:00
+  static readonly DAYS_PER_MONTH = 20;
 
   /**
-   * @param intervalMs 單根 K 線的時間長度（毫秒），30 倍時間下 1 分 K 為 2000ms
+   * 依據交易日編號與當日盤中進度（0 ~ 240 分鐘）寫入分時走勢與多週期 K 線
    */
-  constructor(intervalMs = 2000) {
-    this.intervalMs = intervalMs;
-  }
+  onTradeWithMarketClock(
+    trade: Trade,
+    dayIndex: number,
+    intradayMinute: number
+  ): void {
+    const safeDay = Math.max(0, dayIndex);
+    const clampedMin = Math.max(0, Math.min(CandleAggregator.TRADING_MINUTES_PER_DAY, Math.floor(intradayMinute)));
+    const totalMarketMin = safeDay * CandleAggregator.TRADING_MINUTES_PER_DAY + clampedMin;
 
-  onTrade(trade: Trade): void {
-    const bucketTime = Math.floor(trade.timestamp / this.intervalMs) * this.intervalMs;
-    const current = this.candles[this.candles.length - 1];
+    const buckets: Record<CandleTimeframe, number> = {
+      '1m': totalMarketMin,
+      '5m': Math.floor(totalMarketMin / 5),
+      '1D': safeDay,
+      '1M': Math.floor(safeDay / CandleAggregator.DAYS_PER_MONTH),
+    };
 
-    if (!current || current.timestamp !== bucketTime) {
-      this.candles.push({
-        timestamp: bucketTime,
-        open: trade.price,
-        high: trade.price,
-        low: trade.price,
-        close: trade.price,
+    (Object.keys(buckets) as CandleTimeframe[]).forEach((tf) => {
+      this.pushToSeries(tf, buckets[tf], trade.price, trade.quantity);
+    });
+
+    // 更新當日分時走勢與累計成交均價（VWAP）
+    this.dayTotalTurnover += trade.price * trade.quantity;
+    this.dayTotalVolume += trade.quantity;
+    const vwap = this.dayTotalVolume > 0 ? this.dayTotalTurnover / this.dayTotalVolume : trade.price;
+
+    const lastPt = this.intradayPoints[this.intradayPoints.length - 1];
+    if (!lastPt || lastPt.minuteIndex !== clampedMin) {
+      this.intradayPoints.push({
+        minuteIndex: clampedMin,
+        price: trade.price,
+        vwap,
         volume: trade.quantity,
       });
     } else {
-      current.high = Math.max(current.high, trade.price);
-      current.low = Math.min(current.low, trade.price);
-      current.close = trade.price;
-      current.volume += trade.quantity;
+      lastPt.price = trade.price;
+      lastPt.vwap = vwap;
+      lastPt.volume += trade.quantity;
     }
   }
 
-  getCandles(): Candle[] {
-    return this.candles;
+  resetIntraday(): void {
+    this.intradayPoints = [];
+    this.dayTotalTurnover = 0;
+    this.dayTotalVolume = 0;
   }
 
-  loadCandles(saved: Candle[]): void {
-    this.candles = [...saved];
+  getIntradayPoints(): IntradayPoint[] {
+    return this.intradayPoints;
+  }
+
+  getCandles(tf: CandleTimeframe = '1m'): Candle[] {
+    return this.series[tf] ?? [];
+  }
+
+  exportAll(): {
+    candles: Record<CandleTimeframe, Candle[]>;
+    intraday: IntradayPoint[];
+    dayTotalTurnover: number;
+    dayTotalVolume: number;
+  } {
+    return {
+      candles: structuredClone(this.series),
+      intraday: structuredClone(this.intradayPoints),
+      dayTotalTurnover: this.dayTotalTurnover,
+      dayTotalVolume: this.dayTotalVolume,
+    };
+  }
+
+  loadAll(saved?: {
+    candles?: Partial<Record<CandleTimeframe, Candle[]>>;
+    intraday?: IntradayPoint[];
+    dayTotalTurnover?: number;
+    dayTotalVolume?: number;
+  }): void {
+    if (!saved) return;
+    if (saved.candles) {
+      (['1m', '5m', '1D', '1M'] as CandleTimeframe[]).forEach((tf) => {
+        if (Array.isArray(saved.candles![tf])) {
+          this.series[tf] = [...saved.candles![tf]!];
+        }
+      });
+    }
+    if (Array.isArray(saved.intraday)) {
+      this.intradayPoints = [...saved.intraday];
+    }
+    this.dayTotalTurnover = Number.isFinite(saved.dayTotalTurnover) ? saved.dayTotalTurnover! : 0;
+    this.dayTotalVolume = Number.isFinite(saved.dayTotalVolume) ? saved.dayTotalVolume! : 0;
+  }
+
+  private pushToSeries(tf: CandleTimeframe, bucketKey: number, price: number, volume: number): void {
+    const list = this.series[tf];
+    const current = list[list.length - 1];
+
+    if (!current || current.timestamp !== bucketKey) {
+      list.push({
+        timestamp: bucketKey,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume,
+      });
+
+      if (list.length > 300) {
+        list.shift();
+      }
+    } else {
+      current.high = Math.max(current.high, price);
+      current.low = Math.min(current.low, price);
+      current.close = price;
+      current.volume += volume;
+    }
   }
 }
