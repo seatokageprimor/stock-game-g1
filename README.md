@@ -1,4 +1,4 @@
-# 炒股遊戲  (`stock-game-g1`) — v1.19
+# 炒股遊戲 G1 (`stock-game-g1`) — v1.19
 
 一款基於 TypeScript 與 HTML5 Canvas 打造的台股現貨與指數期貨連續競價、集合競價模擬交易遊戲。支援免安裝瀏覽器直接遊玩，亦支援打包為單一獨立 HTML 檔離線運行。
 
@@ -37,3 +37,7 @@ npm run sim -- --seed=1 --days=100
 
 # 打包為單一獨立 HTML 檔（輸出至 dist/index.html）
 npm run build
+
+## 授權
+
+本專案採用 [MIT License](LICENSE)，可自由使用、修改、散布。
