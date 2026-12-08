@@ -65,6 +65,12 @@ const TARGET_DAILY_TURNOVER_5X: Record<string, number> = {
   '1004': 0.0750,
   '1005': 0.0600,
   '1006': 0.0225,
+  '1007': 0.0250,
+  '1008': 0.0120,
+  '1009': 0.0300,
+  '1010': 0.0500,
+  '1011': 0.0600,
+  '1012': 0.0350,
 };
 
 export function calcTickVolumeBudget(
@@ -1183,6 +1189,29 @@ export async function executeMomentumWhaleStrategy(
   }
 }
 
+/**
+ * 指數套利籃子：照指數的市值加權邏輯，取目前權重最大的前幾檔現貨。
+ * 權重＝股本張數 × 現價，再正規化；新增／移除股票時自動跟著變。
+ */
+function buildIndexWeightBasket(
+  market: LocalMarketAdapter,
+  topN = 5
+): { symbol: string; weight: number }[] {
+  const candidates: { symbol: string; cap: number }[] = [];
+  for (const inst of market.getSelectableInstruments()) {
+    if (inst.isIndex || inst.isFutures) continue;
+    const val = market.getStockValuation(inst.symbol);
+    const ob = market.getOrderBook(inst.symbol);
+    const px = ob.isSimulated && ob.simulatedPrice !== undefined ? ob.simulatedPrice : ob.lastPrice;
+    const cap = (val?.fundamental.totalCapitalLots ?? 0) * px;
+    if (cap > 0) candidates.push({ symbol: inst.symbol, cap });
+  }
+  candidates.sort((a, b) => b.cap - a.cap);
+  const picked = candidates.slice(0, topN);
+  const total = picked.reduce((sum, c) => sum + c.cap, 0);
+  return total > 0 ? picked.map((c) => ({ symbol: c.symbol, weight: c.cap / total })) : [];
+}
+
 export async function executeIndexPairArbStrategy(
   ctx: StrategyContext,
   bot: BotProfile
@@ -1208,11 +1237,8 @@ export async function executeIndexPairArbStrategy(
   const acc = market.getAccountState(bot.id);
   const futPos = acc.positions[cfg.futuresSymbol]?.quantity ?? 0;
 
-  const basket: { symbol: string; weight: number }[] = [
-    { symbol: '1001', weight: 0.68 },
-    { symbol: '1002', weight: 0.17 },
-    { symbol: '1003', weight: 0.15 },
-  ];
+  // 指數是市值加權；套利籃子照市值權重取前五大權值股（新增股票自動反映）
+  const basket = buildIndexWeightBasket(market);
 
   if (Math.abs(spreadDiff) <= unwindThreshold && futPos !== 0) {
     const unwindFutLots = Math.min(Math.abs(futPos), Math.max(4, Math.round(10 * bot.aggression)));
