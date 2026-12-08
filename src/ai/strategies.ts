@@ -32,6 +32,8 @@ export interface WhaleState {
   standDownToday?: boolean;
   standDownPrice?: number;
   overnightDumpTarget?: number;
+  /** 當天開盤前持有的隔日衝部位，用來算「慢慢倒」的進度。 */
+  overnightInitialQty?: number;
   /** 硬停損減半後留下的部位張數（絕對值）；部位歸零或重新加碼才會再觸發。 */
   hardStopHalfQty?: number;
   /** 單一個股冷卻：出清後到這個交易日（含之前）都不再進場。 */
@@ -526,6 +528,7 @@ export async function executeOvernightDayTraderStrategy(
     w.standDownToday = false;
     w.standDownPrice = 0;
     w.overnightDumpTarget = qty > 0 ? qty : 0;
+    w.overnightInitialQty = qty > 0 ? qty : 0;
   }
 
   // 單股冷卻（老大 12-08 定）：出清後 2 個交易日內不再進同一檔。
@@ -550,23 +553,36 @@ export async function executeOvernightDayTraderStrategy(
     Math.max(3, Math.round(tickBudget * (2.2 + rng.next() * 1.8) * scale))
   );
 
-  const isMorningDumpWindow = clock.dayElapsedRealSec <= 175;
-  if (isMorningDumpWindow && qty > 0 && (w.overnightDumpTarget ?? 0) > 0) {
-    const dumpCap = Math.min(qty, w.overnightDumpTarget!);
-    const dumpShot = Math.min(499, dumpCap, Math.max(4, Math.round(shotQty * 1.45)));
+  // 出貨（老大 12-09 定）：不再一開盤就倒光，照盤中時間軸慢慢倒。
+  // 賣出進度用「當天初始部位 - 目前部位」算，被動單成交也算在內，
+  // 進度落後就縮手，等時間追上再倒，避免一開盤灌殺到跌停。
+  const TRADING_SEC = 600;
+  const tradingElapsed = Math.max(0, clock.dayElapsedRealSec - 60);
+  const dumpProgress = Math.min(1, tradingElapsed / TRADING_SEC);
+  const initialQty = w.overnightInitialQty ?? 0;
+  if (clock.session === 'TRADING' && qty > 0 && initialQty > 0) {
+    const soldSoFar = Math.max(0, initialQty - qty);
+    const allowedSold = Math.floor(initialQty * dumpProgress);
+    const room = allowedSold - soldSoFar;
 
-    if (rng.next() < 0.42 && ob.bids[0] && ob.bids[0].price > ob.limitDown) {
-      const execQty = Math.min(ob.bids[0].visibleQuantity, dumpShot);
-      await ctx.safeTakeOrder(bot.id, symbol, 'SELL', ob.bids[0].price, execQty, bot.traderTier);
-      w.overnightDumpTarget = Math.max(0, (w.overnightDumpTarget ?? 0) - execQty);
-    }
+    if (room > 0) {
+      const dumpShot = Math.min(499, room, Math.max(4, Math.round(shotQty * 0.9)));
 
-    const askP = TickSystem.stepUp(ob.lastPrice, false);
-    if (TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, false)) {
-      await ctx.placeSplitBookOrders(bot.id, symbol, 'SELL', askP, dumpShot, false, dumpShot, bot.traderTier);
+      if (rng.next() < 0.35 && ob.bids[0] && ob.bids[0].price > ob.limitDown) {
+        const execQty = Math.min(ob.bids[0].visibleQuantity, dumpShot);
+        await ctx.safeTakeOrder(bot.id, symbol, 'SELL', ob.bids[0].price, execQty, bot.traderTier);
+        w.overnightDumpTarget = Math.max(0, (w.overnightDumpTarget ?? 0) - execQty);
+      }
+
+      const askP = TickSystem.stepUp(ob.lastPrice, false);
+      if (TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, false)) {
+        await ctx.placeSplitBookOrders(bot.id, symbol, 'SELL', askP, Math.min(dumpShot, room), false, dumpShot, bot.traderTier);
+      }
     }
+    // 還沒倒完就不進下午鎖單，才不會一邊倒一邊又買回來。
     return;
   }
+  const overnightUndumped = initialQty > 0 && qty > 0;
 
   const isAfternoonLockWindow = clock.dayElapsedRealSec >= 285;
   const isStrongStock = changePct >= 0.035 || (newsBias >= 0.35 && changePct >= 0.015);
@@ -574,6 +590,7 @@ export async function executeOvernightDayTraderStrategy(
 
   if (
     isAfternoonLockWindow &&
+    !overnightUndumped &&
     isStrongStock &&
     qty < maxLockPos &&
     changePct < 0.092 &&
