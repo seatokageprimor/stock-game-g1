@@ -96,7 +96,7 @@ function boot() {
 
   const startModal = document.getElementById('start-modal') as HTMLDivElement;
   const flowModal = document.getElementById('flow-modal') as HTMLDivElement;
-  const flowTabsEl = document.getElementById('flow-tabs') as HTMLDivElement;
+  const flowSymbolSelect = document.getElementById('flow-symbol-select') as HTMLSelectElement;
   const flowDaySliderEl = document.getElementById('flow-day-slider') as HTMLInputElement;
   const flowDayLabelEl = document.getElementById('flow-day-label') as HTMLSpanElement;
   const flowDayPrevBtn = document.getElementById('btn-flow-day-prev') as HTMLButtonElement;
@@ -597,21 +597,13 @@ function boot() {
           ? `盤後休息結算中（剩 ${realRemSec}s 自動進入次日交易）`
           : `目前時段：${clock.sessionLabel}（權值看外資｜中型看投信與主力｜小型看主力｜自營商避險短沖）`;
 
-    const instruments = market.getSelectableInstruments();
-    flowTabsEl.innerHTML = instruments
-      .map((inst) => {
-        const activeCls = inst.symbol === flowSelectedSymbol ? 'active' : '';
-        const label =
-          inst.symbol === INDEX_SYMBOL
-            ? '全市場總計'
-            : inst.isFutures
-              ? `${inst.symbol} 指數期貨`
-              : inst.isSectorIndex
-                ? inst.name.replace('指數', '板塊')
-                : `${inst.symbol} ${inst.name}`;
-        return `<button class="flow-tab ${activeCls}" data-flow-sym="${inst.symbol}">${label}</button>`;
-      })
-      .join('');
+    if (flowSymbolSelect.value !== flowSelectedSymbol) {
+      flowSymbolSelect.value = flowSelectedSymbol;
+    }
+    if (flowSymbolSelect.value === '') {
+      flowSelectedSymbol = INDEX_SYMBOL;
+      flowSymbolSelect.value = flowSelectedSymbol;
+    }
 
     flowDaySliderEl.min = String(minDay);
     flowDaySliderEl.max = String(maxDay);
@@ -691,10 +683,8 @@ function boot() {
     flowModal.style.display = 'flex';
   }
 
-  flowTabsEl.onmousedown = (e) => {
-    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-flow-sym]');
-    if (!btn) return;
-    flowSelectedSymbol = btn.dataset.flowSym ?? INDEX_SYMBOL;
+  flowSymbolSelect.onchange = () => {
+    flowSelectedSymbol = flowSymbolSelect.value || INDEX_SYMBOL;
     renderFlowModalContent();
   };
 
@@ -792,6 +782,51 @@ function boot() {
     return `${futuresOpt}${marketOpt}${sectorOpts}${stockOpts}`;
   }
 
+  function buildFlowSymbolOptions(): string {
+    const instruments = market.getSelectableInstruments();
+    const futures = instruments.filter((i) => i.isFutures);
+    const taiex = instruments.find((i) => i.symbol === INDEX_SYMBOL);
+    const sectorIndices = instruments.filter((i) => i.isSectorIndex);
+    const stocks = instruments.filter((i) => !i.isIndex && !i.isFutures);
+
+    const groups: string[] = [];
+
+    if (futures.length > 0) {
+      groups.push(
+        `<optgroup label="指數期貨">${futures
+          .map((f) => `<option value="${f.symbol}">${f.symbol} ${f.name}</option>`)
+          .join('')}</optgroup>`
+      );
+    }
+
+    if (taiex) {
+      groups.push(
+        `<optgroup label="大盤"><option value="${taiex.symbol}">${taiex.name}（全市場總計）</option></optgroup>`
+      );
+    }
+
+    if (sectorIndices.length > 0) {
+      groups.push(
+        `<optgroup label="六大板塊">${sectorIndices
+          .map((s) => `<option value="${s.symbol}">${s.name.replace('指數', '板塊')}</option>`)
+          .join('')}</optgroup>`
+      );
+    }
+
+    if (stocks.length > 0) {
+      groups.push(
+        `<optgroup label="個股">${stocks
+          .map((s) => {
+            const tag = s.sector ? `[${SECTOR_SHORT_NAME[s.sector]}] ` : '';
+            return `<option value="${s.symbol}">${s.symbol} ${tag}${s.name}</option>`;
+          })
+          .join('')}</optgroup>`
+      );
+    }
+
+    return groups.join('');
+  }
+
   async function initGame(
     initialCash: number,
     savedSnapshot?: NonNullable<ReturnType<typeof SaveManager.load>>['snapshot']
@@ -823,6 +858,13 @@ function boot() {
 
     symbolSelect.innerHTML = buildGroupedSymbolOptions();
     symbolSelect.value = currentSymbol;
+
+    flowSymbolSelect.innerHTML = buildFlowSymbolOptions();
+    flowSymbolSelect.value = flowSelectedSymbol;
+    if (flowSymbolSelect.value !== flowSelectedSymbol) {
+      flowSelectedSymbol = INDEX_SYMBOL;
+      flowSymbolSelect.value = flowSelectedSymbol;
+    }
 
     leverageSelect.value = String(market.getAccountState().leverage);
     const initPrice = market.getOrderBook(currentSymbol).lastPrice;

@@ -584,24 +584,61 @@
         border-bottom: 1px solid #232b3e;
         padding-bottom: 12px;
       }
-      .flow-tabs {
+      .flow-symbol-bar {
         display: flex;
-        flex-wrap: wrap;
-        gap: 6px;
-        margin: 12px 0;
+        align-items: center;
+        gap: 10px;
+        margin: 12px 0 10px;
       }
-      .flow-tab {
-        background: #1c2436;
-        color: #9aa5be;
+      .flow-symbol-label {
+        font-size: 12px;
+        color: #8b98b8;
+        white-space: nowrap;
+      }
+      .flow-symbol-picker {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        background: #0b101a;
         border: 1px solid #2d374e;
-        padding: 5px 10px;
-        font-size: 12.5px;
-        border-radius: 5px;
+        border-radius: 6px;
+        padding: 6px 10px;
+        transition: border-color 0.15s;
       }
-      .flow-tab.active {
-        background: #25334d;
-        color: #ffd54f;
+      .flow-symbol-picker:hover,
+      .flow-symbol-picker:focus-within {
         border-color: #ffd54f;
+      }
+      #flow-symbol-select {
+        appearance: none;
+        -webkit-appearance: none;
+        flex: 1;
+        background: transparent;
+        border: none;
+        color: #ffffff;
+        font-size: 14.5px;
+        font-weight: 700;
+        letter-spacing: 0.3px;
+        padding: 2px 0;
+        cursor: pointer;
+        outline: none;
+      }
+      #flow-symbol-select option {
+        background: #141926;
+        color: #fff;
+        font-size: 13.5px;
+      }
+      #flow-symbol-select optgroup {
+        background: #141926;
+        color: #8b98b8;
+        font-size: 13px;
+        font-weight: 700;
+      }
+      .flow-symbol-caret {
+        color: #8b98b8;
+        font-size: 11px;
+        margin-left: 8px;
+        pointer-events: none;
       }
       .flow-table {
         width: 100%;
@@ -787,7 +824,13 @@
             <button id="btn-flow-close" style="background:#2b3447;color:#e6ebf5;">關閉</button>
           </div>
         </div>
-        <div class="flow-tabs" id="flow-tabs"></div>
+        <div class="flow-symbol-bar">
+          <span class="flow-symbol-label">查詢標的</span>
+          <div class="flow-symbol-picker" title="切換籌碼統計的標的（指數期貨／大盤／板塊／個股）">
+            <select id="flow-symbol-select" aria-label="切換籌碼統計標的"></select>
+            <span class="flow-symbol-caret">▼</span>
+          </div>
+        </div>
         <div id="flow-day-control" style="display:flex;align-items:center;gap:10px;margin:8px 0 6px;padding:7px 12px;background:#101520;border:1px solid #2d374e;border-radius:6px;">
           <span style="font-size:12px;color:#8b98b8;white-space:nowrap;">查詢天數：</span>
           <button type="button" id="btn-flow-day-prev" style="background:#1c2436;color:#e6ebf5;border:1px solid #2d374e;padding:2px 8px;">◀</button>
