@@ -699,7 +699,7 @@ export class MarketMakerBot {
 
     // 漲跌幅 ≥9.5%／貼漲跌停：掛單也一律改市價（老大 12-09 定）。
     if (this.isLimitMove(symbol)) {
-      await this.placeMarketChunks(accountId, symbol, side, cappedQty, traderTier);
+      await this.placeMarketOrder(accountId, symbol, side, cappedQty, traderTier);
       return;
     }
 
@@ -828,58 +828,53 @@ export class MarketMakerBot {
     return bots.find((b) => b.id !== excludeAccountId && b.strategy === 'PROP_DEALER') ?? bots[0];
   }
 
-  /** 漲跌幅 ≥9.5% 或已貼漲跌停：所有 AI 的買賣都改送市價單（老大 12-09 定）。 */
+  /** 漲跌幅 ≥9.3% 或已貼漲跌停：所有 AI 的買賣都改送市價單（老大 12-09 定）。 */
   private isLimitMove(symbol: string): boolean {
     const ob = this.market.getOrderBook(symbol);
     if (ob.lastPrice >= ob.limitUp || ob.lastPrice <= ob.limitDown) return true;
     const ref = this.market.getRefPrice(symbol);
     if (ref <= 0) return false;
-    return Math.abs((ob.lastPrice - ref) / ref) >= 0.095;
+    return Math.abs((ob.lastPrice - ref) / ref) >= 0.093;
   }
 
   /**
-   * 市價分批送（每筆 499 張）。買在漲停、賣在跌停時，吃不完的單留在漲停／跌停價排隊；
-   * 其餘吃不完就撤掉，避免市價單殘骸掛在另一邊的漲跌停價。
+   * 把原本那筆買賣直接改用市價單送，數量照策略算出來的張數，不另外切固定張數。
+   * 買在漲停、賣在跌停時吃不完就留在漲停／跌停價排隊；其餘吃不完撤掉，
+   * 避免市價單殘骸掛在另一邊的漲跌停價。
    */
-  private async placeMarketChunks(
+  private async placeMarketOrder(
     accountId: string,
     symbol: string,
     side: 'BUY' | 'SELL',
     quantity: number,
-    traderTier: TraderTier,
-    maxChunks = 4
+    traderTier: TraderTier
   ): Promise<void> {
-    let left = Math.max(0, Math.floor(quantity));
-    for (let i = 0; i < maxChunks && left > 0; i++) {
-      const chunk = Math.min(499, left);
-      try {
-        const order = await this.market.placeOrder({
-          accountId,
-          symbol,
-          side,
-          type: 'MARKET',
-          quantity: chunk,
-          traderTier,
-        });
-        left -= order.filledQuantity;
-        if (order.status === 'OPEN' || order.status === 'PARTIAL') {
-          const ob = this.market.getOrderBook(symbol);
-          const keepQueue = (side === 'BUY' && ob.lastPrice >= ob.limitUp) || (side === 'SELL' && ob.lastPrice <= ob.limitDown);
-          if (keepQueue) {
-            this.trackPassive(symbol, order.id);
-          } else {
-            try {
-              await this.market.cancelOrder(order.id);
-            } catch {
-              /* 已成交完就沒得撤 */
-            }
+    const qty = Math.max(1, Math.round(quantity));
+    try {
+      const order = await this.market.placeOrder({
+        accountId,
+        symbol,
+        side,
+        type: 'MARKET',
+        quantity: qty,
+        traderTier,
+      });
+      if (order.status === 'OPEN' || order.status === 'PARTIAL') {
+        const ob = this.market.getOrderBook(symbol);
+        const keepQueue =
+          (side === 'BUY' && ob.lastPrice >= ob.limitUp) || (side === 'SELL' && ob.lastPrice <= ob.limitDown);
+        if (keepQueue) {
+          this.trackPassive(symbol, order.id);
+        } else {
+          try {
+            await this.market.cancelOrder(order.id);
+          } catch {
+            /* 已成交完就沒得撤 */
           }
-          break;
         }
-      } catch (err) {
-        this.recordRejectError(symbol, accountId, err);
-        break;
       }
+    } catch (err) {
+      this.recordRejectError(symbol, accountId, err);
     }
   }
 
@@ -894,7 +889,7 @@ export class MarketMakerBot {
     if (quantity <= 0) return;
 
     if (this.isLimitMove(symbol)) {
-      await this.placeMarketChunks(accountId, symbol, side, quantity, traderTier);
+      await this.placeMarketOrder(accountId, symbol, side, quantity, traderTier);
       return;
     }
 

@@ -20,7 +20,7 @@ export type DiagReason =
   | 'HARD_STOP_ALL'
   | 'HARD_STOP_HALF'
   | 'SKIP_SYMBOL_COOLDOWN'
-  | 'LOCK_LIMIT_UP';
+  | 'ADD_LIMIT_MOVE';
 
 export interface WhaleState {
   accountId: string;
@@ -333,63 +333,6 @@ async function ctaTake(
     if (chunk <= 0) break;
     await ctx.safeTakeOrder(bot.id, symbol, side, opp.price, chunk, bot.traderTier);
     remaining -= chunk;
-  }
-}
-
-/**
- * 台股式鎖漲停：貼近漲停時改用市價單把賣單掃掉，再把大單排到漲停價。
- * 每 tick 最多 4 筆 × 499 張，掃不完下一個 tick 再來；資金不足就只掃單。
- */
-async function lockLimitUp(
-  ctx: StrategyContext,
-  bot: BotProfile,
-  symbol: string,
-  roomLots: number
-): Promise<void> {
-  let left = Math.max(0, Math.min(roomLots, 1_996));
-  const budget = left;
-  for (let i = 0; i < 4 && left > 0; i++) {
-    const ob = ctx.market.getOrderBook(symbol);
-    const ask = ob.asks[0];
-    if (!ask || ask.visibleQuantity <= 0) break;
-    const chunk = Math.min(499, left, ask.visibleQuantity);
-    try {
-      await ctx.market.placeOrder({
-        accountId: bot.id,
-        symbol,
-        side: 'BUY',
-        type: 'MARKET',
-        quantity: chunk,
-        traderTier: bot.traderTier,
-      });
-    } catch {
-      break;
-    }
-    left -= chunk;
-  }
-
-  // 漲停價的排隊單：只補到目標量，不每個 tick 疊一層；被吃掉才補。
-  const ob = ctx.market.getOrderBook(symbol);
-  const queued = ctx.market
-    .getOpenOrders(symbol, bot.id)
-    .filter((o) => o.side === 'BUY' && o.price === ob.limitUp)
-    .reduce((sum, o) => sum + (o.quantity - o.filledQuantity), 0);
-  const targetWall = Math.min(4_999, Math.max(0, roomLots - (budget - left)));
-  const addLots = Math.min(999, targetWall - queued);
-  if (addLots > 0) {
-    try {
-      await ctx.market.placeOrder({
-        accountId: bot.id,
-        symbol,
-        side: 'BUY',
-        type: 'LIMIT',
-        price: ob.limitUp,
-        quantity: addLots,
-        traderTier: bot.traderTier,
-      });
-    } catch {
-      /* 額度不足就只掃單 */
-    }
   }
 }
 
@@ -1219,18 +1162,22 @@ export async function executeMomentumWhaleStrategy(
           ? 0.048
           : Math.max(0.065, 0.11 / Math.sqrt(Math.max(0.5, bot.aggression)));
 
-  // 台股式鎖漲停（老大 12-09 定）：主力大戶在漲幅夠大、貼近漲停時改市價掃單，
-  // 掃完把大單排到漲停價，做出鎖死效果。
-  if (!isFutures && bot.group === 'WHALE' && qty >= 0 && qty < maxWhalePos) {
-    const nearLimitUp = ob.lastPrice >= ob.limitUp * 0.995;
-    if (nearLimitUp && changePct >= 0.07 && newsBias > 0.15 && acc.buyingPower > 80_000_000) {
-      ctx.recordDiag(symbol, bot.id, 'LOCK_LIMIT_UP');
-      await lockLimitUp(ctx, bot, symbol, maxWhalePos - qty);
-      w.phase = 'PUMP';
-      w.ticksLeft = Math.max(w.ticksLeft, 40);
-      w.standDownToday = false;
-      w.standDownPrice = 0;
-      return;
+  // 主力大戶／對沖基金：漲跌幅 >9% 時追加市價單，頻率拉高（老大 12-09 定）。
+  // 原本那筆買賣在 >9.3% 時本來就會轉市價，這裡是「額外再追」的單。
+  if (
+    !isFutures &&
+    (bot.group === 'WHALE' || isForeignHf) &&
+    Math.abs(changePct) > 0.09 &&
+    acc.buyingPower > 80_000_000
+  ) {
+    const side = changePct > 0 ? 'BUY' : 'SELL';
+    const room = side === 'BUY' ? maxWhalePos - qty : maxWhalePos + qty;
+    if (room > 0) {
+      const extraQty = Math.min(room, Math.max(1, Math.round(tickBudget * 1.2 * scale)));
+      ctx.recordDiag(symbol, bot.id, 'ADD_LIMIT_MOVE');
+      for (let i = 0; i < 2; i++) {
+        await ctx.safeTakeOrder(bot.id, symbol, side, ob.lastPrice, extraQty, bot.traderTier);
+      }
     }
   }
 
@@ -1311,7 +1258,9 @@ export async function executeMomentumWhaleStrategy(
   const hasNewsCatalyst = Math.abs(newsBias) > 0.25;
   const bidAnchor = TickSystem.stepDown(ob.lastPrice, isFutures);
   const askAnchor = TickSystem.stepUp(ob.lastPrice, isFutures);
-  const blockBuyOrder = !isFutures && Boolean(w.standDownToday) && !breakoutChasing;
+  // 接近漲停（>9%）時不再踩 5.8% 的停手煞車，讓主力能一路追到鎖住。
+  const blockBuyOrder =
+    !isFutures && Boolean(w.standDownToday) && !breakoutChasing && changePct < 0.09;
 
   if (w.phase === 'ACCUMULATE') {
     const effectiveBias = w.bias + newsBias + regimeWave * 0.8 + fearDirectionBias * 0.5;
@@ -1338,7 +1287,7 @@ export async function executeMomentumWhaleStrategy(
         );
       }
     }
-  } else if (w.phase === 'PUMP' && qty < maxWhalePos && changePct < 0.088 && !blockBuyOrder) {
+  } else if (w.phase === 'PUMP' && qty < maxWhalePos && changePct < 0.099 && !blockBuyOrder) {
     const activeTakeProb = breakoutChasing
       ? 0.35
       : isForeignHf
@@ -1361,7 +1310,7 @@ export async function executeMomentumWhaleStrategy(
     } else if (TickSystem.isValidPrice(bidAnchor, ob.limitUp, ob.limitDown, isFutures)) {
       await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidAnchor, Math.round(whaleWallQty * 1.25), false, whaleWallQty, bot.traderTier);
     }
-  } else if (w.phase === 'DUMP' && qty > -maxWhalePos && changePct > -0.088) {
+  } else if (w.phase === 'DUMP' && qty > -maxWhalePos && changePct > -0.099) {
     const activeTakeProb = isForeignHf
       ? hasNewsCatalyst
         ? 0.28

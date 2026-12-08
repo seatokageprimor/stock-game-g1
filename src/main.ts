@@ -18,15 +18,14 @@ import type { ChartViewMode, OrderBookSnapshot, OrderSide, OrderType, Performanc
  * 昨收不會等於今天的漲跌停（漲跌停以昨收推算），所以不必擔心拿昨收冒充。
  */
 function resolveQuoteLamp(
-  ob: OrderBookSnapshot,
-  isIndex: boolean
+  ob: OrderBookSnapshot
 ): { activePrice: number; isLimitUp: boolean; isLimitDown: boolean } {
   const hasSimQuote = ob.isSimulated === true && ob.simulatedPrice !== undefined;
   const activePrice = hasSimQuote ? ob.simulatedPrice! : ob.lastPrice;
   return {
     activePrice,
-    isLimitUp: !isIndex && activePrice >= ob.limitUp,
-    isLimitDown: !isIndex && activePrice <= ob.limitDown,
+    isLimitUp: activePrice >= ob.limitUp,
+    isLimitDown: activePrice <= ob.limitDown,
   };
 }
 
@@ -1507,7 +1506,7 @@ function boot() {
     }
     qhCodeEl.textContent = currentSymbol;
 
-    const { activePrice, isLimitUp, isLimitDown } = resolveQuoteLamp(ob, isIndex);
+    const { activePrice, isLimitUp, isLimitDown } = resolveQuoteLamp(ob);
     const diff = activePrice - refPrice;
     const pct = refPrice > 0 ? (diff / refPrice) * 100 : 0;
     const isUp = diff > 0.0001;
