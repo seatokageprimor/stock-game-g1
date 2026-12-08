@@ -19,7 +19,8 @@ export type DiagReason =
   | 'PLACED_TAKE'
   | 'HARD_STOP_ALL'
   | 'HARD_STOP_HALF'
-  | 'SKIP_SYMBOL_COOLDOWN';
+  | 'SKIP_SYMBOL_COOLDOWN'
+  | 'LOCK_LIMIT_UP';
 
 export interface WhaleState {
   accountId: string;
@@ -332,6 +333,63 @@ async function ctaTake(
     if (chunk <= 0) break;
     await ctx.safeTakeOrder(bot.id, symbol, side, opp.price, chunk, bot.traderTier);
     remaining -= chunk;
+  }
+}
+
+/**
+ * 台股式鎖漲停：貼近漲停時改用市價單把賣單掃掉，再把大單排到漲停價。
+ * 每 tick 最多 4 筆 × 499 張，掃不完下一個 tick 再來；資金不足就只掃單。
+ */
+async function lockLimitUp(
+  ctx: StrategyContext,
+  bot: BotProfile,
+  symbol: string,
+  roomLots: number
+): Promise<void> {
+  let left = Math.max(0, Math.min(roomLots, 1_996));
+  const budget = left;
+  for (let i = 0; i < 4 && left > 0; i++) {
+    const ob = ctx.market.getOrderBook(symbol);
+    const ask = ob.asks[0];
+    if (!ask || ask.visibleQuantity <= 0) break;
+    const chunk = Math.min(499, left, ask.visibleQuantity);
+    try {
+      await ctx.market.placeOrder({
+        accountId: bot.id,
+        symbol,
+        side: 'BUY',
+        type: 'MARKET',
+        quantity: chunk,
+        traderTier: bot.traderTier,
+      });
+    } catch {
+      break;
+    }
+    left -= chunk;
+  }
+
+  // 漲停價的排隊單：只補到目標量，不每個 tick 疊一層；被吃掉才補。
+  const ob = ctx.market.getOrderBook(symbol);
+  const queued = ctx.market
+    .getOpenOrders(symbol, bot.id)
+    .filter((o) => o.side === 'BUY' && o.price === ob.limitUp)
+    .reduce((sum, o) => sum + (o.quantity - o.filledQuantity), 0);
+  const targetWall = Math.min(4_999, Math.max(0, roomLots - (budget - left)));
+  const addLots = Math.min(999, targetWall - queued);
+  if (addLots > 0) {
+    try {
+      await ctx.market.placeOrder({
+        accountId: bot.id,
+        symbol,
+        side: 'BUY',
+        type: 'LIMIT',
+        price: ob.limitUp,
+        quantity: addLots,
+        traderTier: bot.traderTier,
+      });
+    } catch {
+      /* 額度不足就只掃單 */
+    }
   }
 }
 
@@ -1160,6 +1218,21 @@ export async function executeMomentumWhaleStrategy(
         : capTier === 'LARGE'
           ? 0.048
           : Math.max(0.065, 0.11 / Math.sqrt(Math.max(0.5, bot.aggression)));
+
+  // 台股式鎖漲停（老大 12-09 定）：主力大戶在漲幅夠大、貼近漲停時改市價掃單，
+  // 掃完把大單排到漲停價，做出鎖死效果。
+  if (!isFutures && bot.group === 'WHALE' && qty >= 0 && qty < maxWhalePos) {
+    const nearLimitUp = ob.lastPrice >= ob.limitUp * 0.995;
+    if (nearLimitUp && changePct >= 0.07 && newsBias > 0.15 && acc.buyingPower > 80_000_000) {
+      ctx.recordDiag(symbol, bot.id, 'LOCK_LIMIT_UP');
+      await lockLimitUp(ctx, bot, symbol, maxWhalePos - qty);
+      w.phase = 'PUMP';
+      w.ticksLeft = Math.max(w.ticksLeft, 40);
+      w.standDownToday = false;
+      w.standDownPrice = 0;
+      return;
+    }
+  }
 
   w.ticksLeft--;
 
