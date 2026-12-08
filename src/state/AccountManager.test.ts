@@ -542,8 +542,10 @@ describe('AccountManager & LocalMarketAdapter', () => {
     expect(prevSession).toBe('PRE_OPEN');
 
     let guard = 0;
+    const transitionTexts: string[] = [];
     while (market.getGameClock().tradingDay < 31 && guard++ < 60_000) {
-      market.stepSimulation(0.5);
+      const step = market.stepSimulation(0.5);
+      for (const ev of step.events) transitionTexts.push(ev.text);
       const currSession = market.getGameClock().session;
       if (currSession !== prevSession) {
         expect(currSession).toBe(validTransitions[prevSession]);
@@ -554,7 +556,8 @@ describe('AccountManager & LocalMarketAdapter', () => {
     expect(market.getGameClock().tradingDay).toBe(31);
 
     const feed = market.getNewsFeed(40);
-    expect(feed.some((n) => n.headline.includes('Day 10 指數期貨結算日'))).toBe(true);
+    // 新聞流只留最近 40 筆，Day 10 可能已被洗掉；改用階段轉換事件驗證結算有發生。
+    expect(transitionTexts.some((t) => t.includes('Day 10 指數期貨結算日'))).toBe(true);
     expect(feed.some((n) => n.headline.includes('Day 20 指數期貨結算日'))).toBe(true);
     expect(feed.some((n) => n.headline.includes('Day 30 指數期貨結算日'))).toBe(true);
     expect(feed.some((n) => n.category === 'EARNINGS' && n.day === 15)).toBe(true);
