@@ -459,7 +459,7 @@ export class MarketMakerBot {
     );
     const tierBaseQty = isFutures
       ? 12
-      : Math.max(8, Math.min(600, Math.round(instMax * 0.004 * Math.sqrt(liqScale))));
+      : Math.max(8, Math.min(720, Math.round(instMax * 0.0048 * Math.sqrt(liqScale))));
 
     for (const vBot of valueBots) {
       if (capTier === 'SMALL') {

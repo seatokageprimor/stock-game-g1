@@ -19,8 +19,7 @@ export type DiagReason =
   | 'PLACED_TAKE'
   | 'HARD_STOP_ALL'
   | 'HARD_STOP_HALF'
-  | 'SKIP_SYMBOL_COOLDOWN'
-  | 'ADD_LIMIT_MOVE';
+  | 'SKIP_SYMBOL_COOLDOWN';
 
 export interface WhaleState {
   accountId: string;
@@ -423,7 +422,7 @@ export async function executeCtaTrendFundStrategy(
   const tickBudget = calcTickVolumeBudget(symbol, floatLots, isFutures, newsBias, changePct, sentiment.fearIndex);
   const shotQty = Math.min(
     1_996,
-    Math.max(1, Math.round(tickBudget * (isFutures ? 1.0 : 1.15) * scale * volDampener * (0.5 + rng.next() * 0.6)))
+    Math.max(1, Math.round(tickBudget * (isFutures ? 1.0 : 1.15) * scale * volDampener * (0.5 + rng.next() * 0.6) * 0.8))
   );
 
   const stopLossHit = qty !== 0 && pnlPct < -0.045;
@@ -632,7 +631,7 @@ export async function executePassiveLongFundStrategy(
   const minBaseByTier = capTier === 'LARGE' ? 15 : capTier === 'MID' ? 8 : 3;
   const baseQty = Math.max(
     minBaseByTier,
-    Math.min(480, Math.round(tickBudget * (capTier === 'LARGE' ? 2.6 : 1.8) * weightScale))
+    Math.min(560, Math.round(tickBudget * (capTier === 'LARGE' ? 2.6 : 1.8) * weightScale * 1.2))
   );
   const sliceQty = Math.max(12, Math.round(35 * Math.max(0.5, liqScale) * capWeight * (0.85 + rng.next() * 0.35)));
 
@@ -871,8 +870,8 @@ export async function executeValueInstitutionStrategy(
 
   const largeWallBoost = capTier === 'LARGE' ? 1.85 : 1.25;
   const zoneWallScale = (insidePeBand ? 1.15 : 1.55) * largeWallBoost;
-  const baseWall = Math.max(6, Math.round(maxLongLots * 0.0028 * zoneWallScale));
-  const sliceVisible = Math.max(10, Math.round(42 * liqScale * capWeight * largeWallBoost * (0.8 + rng.next() * 0.45)));
+  const baseWall = Math.max(6, Math.round(maxLongLots * 0.0028 * zoneWallScale * 1.2));
+  const sliceVisible = Math.max(10, Math.round(48 * liqScale * capWeight * largeWallBoost * (0.8 + rng.next() * 0.45)));
 
   const biasValuationShift = (sectorMult - 1) * 0.055;
   const hedgeBoost = isDefensive && rawIndexPct < -0.025 ? Math.min(0.02, Math.abs(rawIndexPct) * 0.25) : 0;
@@ -1162,25 +1161,6 @@ export async function executeMomentumWhaleStrategy(
           ? 0.048
           : Math.max(0.065, 0.11 / Math.sqrt(Math.max(0.5, bot.aggression)));
 
-  // 主力大戶／對沖基金：漲跌幅 >9% 時追加市價單，頻率拉高（老大 12-09 定）。
-  // 原本那筆買賣在 >9.3% 時本來就會轉市價，這裡是「額外再追」的單。
-  if (
-    !isFutures &&
-    (bot.group === 'WHALE' || isForeignHf) &&
-    Math.abs(changePct) > 0.09 &&
-    acc.buyingPower > 80_000_000
-  ) {
-    const side = changePct > 0 ? 'BUY' : 'SELL';
-    const room = side === 'BUY' ? maxWhalePos - qty : maxWhalePos + qty;
-    if (room > 0) {
-      const extraQty = Math.min(room, Math.max(1, Math.round(tickBudget * 1.2 * scale)));
-      ctx.recordDiag(symbol, bot.id, 'ADD_LIMIT_MOVE');
-      for (let i = 0; i < 2; i++) {
-        await ctx.safeTakeOrder(bot.id, symbol, side, ob.lastPrice, extraQty, bot.traderTier);
-      }
-    }
-  }
-
   w.ticksLeft--;
 
   if (needsDeleverage && qty !== 0) {
@@ -1248,11 +1228,11 @@ export async function executeMomentumWhaleStrategy(
   const burstJitter = 0.45 + rng.next() * 0.8;
   const whaleCannonQty = Math.min(
     499,
-    Math.max(2, Math.round(tickBudget * (isFutures ? 1.2 + rng.next() * 1.2 : 2.2 + rng.next() * 2.0) * scale * firepowerMult * chaseBoost * burstJitter))
+    Math.max(2, Math.round(tickBudget * (isFutures ? 1.2 + rng.next() * 1.2 : 2.2 + rng.next() * 2.0) * scale * firepowerMult * chaseBoost * burstJitter * 0.8))
   );
   const whaleWallQty = Math.min(
     499,
-    Math.max(3, Math.round(tickBudget * (isFutures ? 1.1 + rng.next() * 1.0 : 1.6 + rng.next() * 1.4) * scale * firepowerMult * chaseBoost))
+    Math.max(3, Math.round(tickBudget * (isFutures ? 1.1 + rng.next() * 1.0 : 1.6 + rng.next() * 1.4) * scale * firepowerMult * chaseBoost * 0.8))
   );
 
   const hasNewsCatalyst = Math.abs(newsBias) > 0.25;
