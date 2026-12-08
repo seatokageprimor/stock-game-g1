@@ -90,7 +90,212 @@ function formatAccountMoney(amountNtd: number): string {
   return Math.round(amountNtd).toLocaleString();
 }
 
+/**
+ * Console 除錯介面（2026-12-08 老大要）：在瀏覽器 console 打 G1.assets() 看全場資產。
+ * 只讀 market 的公開查詢，不碰撮合／AI 邏輯。開槓桿的帳戶一樣準：
+ * 淨值＝現金＋持股市值＋期貨未實現損益，槓桿只會反映在「借貸」與「維持率」。
+ */
+const PARTICIPANT_GROUP_LABEL: Record<string, string> = {
+  PLAYER: '玩家',
+  FOREIGN: '外資法人',
+  TRUST: '投信法人',
+  DEALER: '自營商',
+  WHALE: '主力大戶',
+  RETAIL: '散戶群',
+};
+
+interface ConsoleAccountRow {
+  角色: string;
+  名稱: string;
+  帳戶: string;
+  現金億: number;
+  借貸億: number;
+  淨值億: number;
+  維持率: number | null;
+  已實現億: number;
+  未實現億: number;
+  持股檔數: number;
+}
+
+interface ConsoleGroupRow {
+  角色: string;
+  帳戶數: number;
+  現金億: number;
+  借貸億: number;
+  淨值億: number;
+  已實現億: number;
+  未實現億: number;
+}
+
+interface ConsoleAccountDetail {
+  summary: Record<string, number | string | null>;
+  positions: Record<string, number | string>[];
+}
+
+declare global {
+  interface Window {
+    G1?: {
+      readonly market: LocalMarketAdapter;
+      readonly bot: MarketMakerBot;
+      assets(): ConsoleAccountRow[];
+      groups(): ConsoleGroupRow[];
+      account(accountId: string): ConsoleAccountDetail | null;
+      ids(): string[];
+      help(): void;
+    };
+  }
+}
+
+function toYi(n: number): number {
+  return Math.round(n / 1_000_000) / 100;
+}
+
+function collectConsoleAccounts(): ConsoleAccountRow[] {
+  const entries: { id: string; name: string; group: string }[] = [
+    { id: market.getDefaultPlayerId(), name: '玩家（你）', group: 'PLAYER' },
+    ...market.getBotProfiles().map((b) => ({ id: b.id, name: b.name, group: b.group })),
+  ];
+
+  return entries.map((e) => {
+    const st = market.getAccountState(e.id);
+    const positions = Object.values(st.positions).filter((p) => p.quantity !== 0);
+    const unrealized = positions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
+    return {
+      角色: PARTICIPANT_GROUP_LABEL[e.group] ?? e.group,
+      名稱: e.name,
+      帳戶: e.id,
+      現金億: toYi(st.cash),
+      借貸億: toYi(st.borrowedAmount),
+      淨值億: toYi(st.equity),
+      維持率: st.marginRatio,
+      已實現億: toYi(st.realizedPnl),
+      未實現億: toYi(unrealized),
+      持股檔數: positions.length,
+    };
+  });
+}
+
+function installConsoleApi(): void {
+  const ready = (): boolean => {
+    if (!gameStarted || !market) {
+      console.warn('G1：遊戲還沒開始，先選本金進場。');
+      return false;
+    }
+    return true;
+  };
+
+  const ids = (): string[] => [
+    market.getDefaultPlayerId(),
+    ...market.getBotProfiles().map((b) => b.id),
+  ];
+
+  const assets = (): ConsoleAccountRow[] => {
+    if (!ready()) return [];
+    const rows = collectConsoleAccounts();
+    console.table(rows);
+    return rows;
+  };
+
+  const groups = (): ConsoleGroupRow[] => {
+    if (!ready()) return [];
+    const agg = new Map<string, ConsoleGroupRow>();
+    for (const r of collectConsoleAccounts()) {
+      const g =
+        agg.get(r.角色) ??
+        ({ 角色: r.角色, 帳戶數: 0, 現金億: 0, 借貸億: 0, 淨值億: 0, 已實現億: 0, 未實現億: 0 } satisfies ConsoleGroupRow);
+      g.帳戶數 += 1;
+      g.現金億 += r.現金億;
+      g.借貸億 += r.借貸億;
+      g.淨值億 += r.淨值億;
+      g.已實現億 += r.已實現億;
+      g.未實現億 += r.未實現億;
+      agg.set(r.角色, g);
+    }
+    const rows = [...agg.values()].map((g) => ({
+      ...g,
+      現金億: Math.round(g.現金億 * 100) / 100,
+      借貸億: Math.round(g.借貸億 * 100) / 100,
+      淨值億: Math.round(g.淨值億 * 100) / 100,
+      已實現億: Math.round(g.已實現億 * 100) / 100,
+      未實現億: Math.round(g.未實現億 * 100) / 100,
+    }));
+    console.table(rows);
+    return rows;
+  };
+
+  const account = (accountId: string): ConsoleAccountDetail | null => {
+    if (!ready()) return null;
+    if (!ids().includes(accountId)) {
+      console.warn(`G1：找不到帳戶「${accountId}」。可用 id：`, ids());
+      return null;
+    }
+    const st = market.getAccountState(accountId);
+    const held = Object.values(st.positions).filter((p) => p.quantity !== 0);
+    const unrealized = held.reduce((sum, p) => sum + p.unrealizedPnl, 0);
+    const summary: Record<string, number | string | null> = {
+      帳戶: accountId,
+      現金: st.cash,
+      淨值: st.equity,
+      已實現損益: st.realizedPnl,
+      未實現損益: unrealized,
+      槓桿倍數: st.leverage,
+      借貸金額: st.borrowedAmount,
+      可用購買力: st.buyingPower,
+      已用保證金: st.usedMargin,
+      維持保證金: st.maintenanceMargin,
+      維持率: st.marginRatio,
+    };
+    const positions: Record<string, number | string>[] = held.map((p) => ({
+      代碼: p.symbol,
+      方向: p.quantity > 0 ? '多' : '空',
+      數量: Math.abs(p.quantity),
+      均價: p.averageEntryPrice,
+      現價: market.getOrderBook(p.symbol).lastPrice,
+      未實現損益: p.unrealizedPnl,
+      類別: p.isFutures ? '期貨' : '現貨',
+      斷頭價: p.liquidationPrice ?? '-',
+    }));
+    console.log(`G1.account('${accountId}')（金額單位：元）`);
+    console.table([summary]);
+    if (positions.length > 0) {
+      console.table(positions);
+    } else {
+      console.info('目前空手');
+    }
+    return { summary, positions };
+  };
+
+  const help = (): void => {
+    console.log(
+      [
+        'G1 除錯指令（只讀，不改遊戲）：',
+        '  G1.assets()        全場帳戶資產表（億元；維持率＝淨值／總名目部位）',
+        '  G1.groups()        按角色合計（玩家／外資／投信／自營商／主力／散戶）',
+        '  G1.account(id)     單一帳戶明細＋逐檔部位（金額單位：元）',
+        '  G1.ids()           列出所有帳戶 id',
+        '  G1.market / G1.bot 原始物件（進階除錯）',
+      ].join('\n')
+    );
+  };
+
+  window.G1 = {
+    get market() {
+      return market;
+    },
+    get bot() {
+      return bot;
+    },
+    assets,
+    groups,
+    account,
+    ids,
+    help,
+  };
+  console.info('G1 除錯指令已就緒：打 G1.help() 看用法');
+}
+
 function boot() {
+  installConsoleApi();
   const canvas = document.getElementById('chart') as HTMLCanvasElement;
   const renderer = new ChartRenderer(canvas);
 
