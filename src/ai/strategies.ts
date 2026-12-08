@@ -1261,9 +1261,7 @@ export async function executeMomentumWhaleStrategy(
   const hasNewsCatalyst = Math.abs(newsBias) > 0.25;
   const bidAnchor = TickSystem.stepDown(ob.lastPrice, isFutures);
   const askAnchor = TickSystem.stepUp(ob.lastPrice, isFutures);
-  // 接近漲停（>9%）時不再踩 5.8% 的停手煞車，讓主力能一路追到鎖住。
-  const blockBuyOrder =
-    !isFutures && Boolean(w.standDownToday) && !breakoutChasing && changePct < 0.09;
+  const blockBuyOrder = !isFutures && Boolean(w.standDownToday) && !breakoutChasing;
 
   if (w.phase === 'ACCUMULATE') {
     const effectiveBias = w.bias + newsBias + regimeWave * 0.8 + fearDirectionBias * 0.5;
@@ -1290,7 +1288,7 @@ export async function executeMomentumWhaleStrategy(
         );
       }
     }
-  } else if (w.phase === 'PUMP' && qty < maxWhalePos && changePct < 0.099 && !blockBuyOrder) {
+  } else if (w.phase === 'PUMP' && qty < maxWhalePos && changePct < 0.088 && !blockBuyOrder) {
     const activeTakeProb = breakoutChasing
       ? 0.35
       : isForeignHf
@@ -1313,7 +1311,7 @@ export async function executeMomentumWhaleStrategy(
     } else if (TickSystem.isValidPrice(bidAnchor, ob.limitUp, ob.limitDown, isFutures)) {
       await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidAnchor, Math.round(whaleWallQty * 1.25), false, whaleWallQty, bot.traderTier);
     }
-  } else if (w.phase === 'DUMP' && qty > -maxWhalePos && changePct > -0.099) {
+  } else if (w.phase === 'DUMP' && qty > -maxWhalePos && changePct > -0.088) {
     const activeTakeProb = isForeignHf
       ? hasNewsCatalyst
         ? 0.28
