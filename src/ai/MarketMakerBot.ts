@@ -1,6 +1,6 @@
 import { OrderRejectError, type LocalMarketAdapter } from '../core/LocalMarketAdapter';
 import { TickSystem } from '../core/TickSystem';
-import type { OrderSide, TraderTier } from '../types/market';
+import type { OrderBookSnapshot, OrderSide, TraderTier } from '../types/market';
 import type { BotProfile } from './bots.config';
 import {
   executeActiveEtfFundStrategy,
@@ -713,12 +713,18 @@ export class MarketMakerBot {
     let cappedQty = Math.max(1, Math.round(totalQty));
 
     // 只有主動單（safeTakeOrder）在 9.3% 以上轉市價；被動掛單維持限價排隊。
-    // 漲停／跌停鎖住時全部不掛被動單，只讓主動單（市價）自己去排；
-    // 被撬開、離開漲跌停後，下一 tick 就自動恢復被動掛單。
-    {
+    // 漲停鎖住後不再掛被動賣單、跌停鎖住後不再掛被動買單（掛了也是白白被吃）；
+    // 另一邊（漲停的買、跌停的賣）掛在漲停／跌停價排隊，牆才不會消失。
+    if (!this.market.isFuturesSymbol(symbol)) {
       const limitOb = this.market.getOrderBook(symbol);
-      if (limitOb.lastPrice >= limitOb.limitUp || limitOb.lastPrice <= limitOb.limitDown) {
-        return;
+      if (limitOb.lastPrice >= limitOb.limitUp) {
+        if (side === 'SELL') return;
+        price = limitOb.limitUp;
+        isPostOnly = false;
+      } else if (limitOb.lastPrice <= limitOb.limitDown) {
+        if (side === 'BUY') return;
+        price = limitOb.limitDown;
+        isPostOnly = false;
       }
     }
 
@@ -856,6 +862,62 @@ export class MarketMakerBot {
     return Math.abs((ob.lastPrice - ref) / ref) >= 0.093;
   }
 
+  /**
+   * 主力／對沖基金剛把價格掃上漲停或跌停那一刻，追加一筆市價大單鎖住。
+   * 只看這一筆 take 進來前還沒在漲跌停、出去後已貼上去，避免同一根漲停每 tick 重複加單。
+   */
+  private async maybeLockLimit(
+    accountId: string,
+    symbol: string,
+    beforeOb: OrderBookSnapshot
+  ): Promise<void> {
+    if (this.market.isFuturesSymbol(symbol)) return;
+    if (this.market.getGameClock().session !== 'TRADING') return;
+    const bot = this.market.getBotProfiles().find((b) => b.id === accountId);
+    if (!bot || bot.strategy !== 'MOMENTUM_WHALE') return;
+
+    const ob = this.market.getOrderBook(symbol);
+    if (beforeOb.lastPrice < beforeOb.limitUp && ob.lastPrice >= ob.limitUp) {
+      await this.placeLimitLockOrder(accountId, symbol, 'BUY', bot.traderTier);
+    } else if (beforeOb.lastPrice > beforeOb.limitDown && ob.lastPrice <= ob.limitDown) {
+      await this.placeLimitLockOrder(accountId, symbol, 'SELL', bot.traderTier);
+    }
+  }
+
+  /**
+   * 鎖漲跌停的大單：市價單吃光另一邊後，剩下的留在漲停／跌停價排隊。
+   * 張數抓流通張數的 0.15%，單筆上限 499 張所以拆筆，最少 499、最多 1,996。
+   * 刻意不掛進 passiveOrderIds，跨 tick 才不會被 clearPassiveOrders 清掉，牆鎖得住。
+   */
+  private async placeLimitLockOrder(
+    accountId: string,
+    symbol: string,
+    side: 'BUY' | 'SELL',
+    traderTier: TraderTier
+  ): Promise<void> {
+    const valuation = this.market.getStockValuation(symbol);
+    const floatLots = valuation?.fundamental.floatLots ?? 200_000;
+    let remaining = Math.min(1996, Math.max(499, Math.round(floatLots * 0.0015)));
+
+    while (remaining > 0) {
+      const chunk = Math.min(499, remaining);
+      try {
+        await this.market.placeOrder({
+          accountId,
+          symbol,
+          side,
+          type: 'MARKET',
+          quantity: chunk,
+          traderTier,
+        });
+        remaining -= chunk;
+      } catch (err) {
+        this.recordRejectError(symbol, accountId, err);
+        break;
+      }
+    }
+  }
+
 
 
   /**
@@ -900,6 +962,20 @@ export class MarketMakerBot {
   }
 
   private async safeTakeOrder(
+    accountId: string,
+    symbol: string,
+    side: 'BUY' | 'SELL',
+    price: number,
+    quantity: number,
+    traderTier: TraderTier
+  ): Promise<void> {
+    if (quantity <= 0) return;
+    const beforeOb = this.market.getOrderBook(symbol);
+    await this.executeTakeOrder(accountId, symbol, side, price, quantity, traderTier);
+    await this.maybeLockLimit(accountId, symbol, beforeOb);
+  }
+
+  private async executeTakeOrder(
     accountId: string,
     symbol: string,
     side: 'BUY' | 'SELL',
