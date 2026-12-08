@@ -18,7 +18,8 @@ export type DiagReason =
   | 'PLACED_PASSIVE'
   | 'PLACED_TAKE'
   | 'HARD_STOP_ALL'
-  | 'HARD_STOP_HALF';
+  | 'HARD_STOP_HALF'
+  | 'SKIP_SYMBOL_COOLDOWN';
 
 export interface WhaleState {
   accountId: string;
@@ -32,6 +33,10 @@ export interface WhaleState {
   overnightDumpTarget?: number;
   /** 硬停損減半後留下的部位張數（絕對值）；部位歸零或重新加碼才會再觸發。 */
   hardStopHalfQty?: number;
+  /** 單一個股冷卻：出清後到這個交易日（含之前）都不再進場。 */
+  cooldownUntilDay?: number;
+  /** 上一個 tick 的部位張數，用來判斷「這一檔剛出清」。 */
+  lastQty?: number;
 }
 
 export interface StrategyContext {
@@ -520,6 +525,20 @@ export async function executeOvernightDayTraderStrategy(
     w.standDownToday = false;
     w.standDownPrice = 0;
     w.overnightDumpTarget = qty > 0 ? qty : 0;
+  }
+
+  // 單股冷卻（老大 12-08 定）：出清後 2 個交易日內不再進同一檔。
+  if (qty === 0) {
+    if ((w.lastQty ?? 0) !== 0) {
+      w.cooldownUntilDay = clock.tradingDay + 2;
+    }
+    w.lastQty = 0;
+    if ((w.cooldownUntilDay ?? 0) > clock.tradingDay) {
+      ctx.recordDiag(symbol, bot.id, 'SKIP_SYMBOL_COOLDOWN');
+      return;
+    }
+  } else {
+    w.lastQty = qty;
   }
 
   const changePct = refPrice > 0 ? (ob.lastPrice - refPrice) / refPrice : 0;
@@ -1054,6 +1073,23 @@ export async function executeMomentumWhaleStrategy(
   const avg = pos?.averageEntryPrice ?? ob.lastPrice;
   const profitPct = qty !== 0 ? ((ob.lastPrice - avg) / avg) * Math.sign(qty) : 0;
   const changePct = refPrice > 0 ? (ob.lastPrice - refPrice) / refPrice : 0;
+
+  // 單股冷卻（老大 12-08 定）：主力大戶出清某一檔後，2 個交易日內不再進同一檔，
+  // 避免「隔天倒完、外資續拉又認錯買回」把股價甩上去。
+  if (bot.group === 'WHALE') {
+    if (qty === 0) {
+      if ((w.lastQty ?? 0) !== 0) {
+        w.cooldownUntilDay = currentDay + 2;
+      }
+      w.lastQty = 0;
+      if ((w.cooldownUntilDay ?? 0) > currentDay) {
+        ctx.recordDiag(symbol, bot.id, 'SKIP_SYMBOL_COOLDOWN');
+        return;
+      }
+    } else {
+      w.lastQty = qty;
+    }
+  }
 
   // 硬停損（老大 12-08 定）：-15% 全清、-8% 減半。
   // 不看 phase、不看冷卻，觸價就砍；減半只做一次，部位歸零或重新加碼才會再觸發。
