@@ -714,12 +714,13 @@ export class MarketMakerBot {
 
     // 只有主動單（safeTakeOrder）在 9.3% 以上轉市價；被動掛單維持限價排隊。
     if (!this.market.isFuturesSymbol(symbol)) {
-      // 貼到漲跌停時，被動單價夾在漲停／跌停內，讓另一邊永遠有人排隊。
+      // 貼到漲停／跌停時，買賣都掛在漲停價／跌停價排隊，
+      // 這樣委買（委賣）牆不會消失，漲停也翹得開。
       const limitOb = this.market.getOrderBook(symbol);
-      if (limitOb.lastPrice >= limitOb.limitUp && side === 'SELL') {
+      if (limitOb.lastPrice >= limitOb.limitUp) {
         price = limitOb.limitUp;
         isPostOnly = false;
-      } else if (limitOb.lastPrice <= limitOb.limitDown && side === 'BUY') {
+      } else if (limitOb.lastPrice <= limitOb.limitDown) {
         price = limitOb.limitDown;
         isPostOnly = false;
       }
