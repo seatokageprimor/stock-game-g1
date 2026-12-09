@@ -21,7 +21,8 @@ export type DiagReason =
   | 'HARD_STOP_HALF'
   | 'SKIP_SYMBOL_COOLDOWN'
   | 'NEWS_DAY_SWEEP'
-  | 'SKIP_HEDGE_ONLY';
+  | 'SKIP_HEDGE_ONLY'
+  | 'SKIP_OPENING_BLACKOUT';
 
 export interface WhaleState {
   accountId: string;
@@ -1148,6 +1149,14 @@ export async function executeMomentumWhaleStrategy(
     return;
   }
 
+  const clock = market.getGameClock();
+  if (!isFutures && (bot.group === 'WHALE' || isForeignHf) && clock.dayElapsedRealSec < 120) {
+    // 開盤前 30 分鐘（dayElapsed 0=08:30，60=09:00，120=09:30）大戶與對沖基金不動作，
+    // 避免一開盤就倒貨砍到跌停；09:30 後才恢復盤中交易。
+    ctx.recordDiag(symbol, bot.id, 'SKIP_OPENING_BLACKOUT');
+    return;
+  }
+
   if (isFutures && (await protectFuturesMargin(ctx, bot, symbol))) {
     return;
   }
@@ -1166,7 +1175,7 @@ export async function executeMomentumWhaleStrategy(
   const fearDirectionBias = (40 - sentiment.fearIndex) / 70;
 
   const w = ctx.getWhaleState(symbol, bot);
-  const currentDay = market.getGameClock().tradingDay;
+  const currentDay = clock.tradingDay;
   if (w.trackedDay !== currentDay) {
     w.trackedDay = currentDay;
     w.standDownToday = false;

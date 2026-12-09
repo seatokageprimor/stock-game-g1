@@ -577,7 +577,9 @@ export class MarketMakerBot {
 
     const whaleBots = bots.filter((b) => b.strategy === 'MOMENTUM_WHALE');
     const retailBot = bots.find((b) => b.strategy === 'RETAIL_SWARM');
-    if (whaleBots.length > 0 && retailBot) {
+    // 老大 12-09 定：開盤競價不讓大戶／對沖基金掛單倒貨（會累積成開盤大賣壓），
+    // 只讓它們在收盤競價參與；盤中要賣是 09:30 之後的事。
+    if (session === 'PRE_CLOSE' && whaleBots.length > 0 && retailBot) {
       const chosenWhale = whaleBots[Math.floor(rng.next() * whaleBots.length)];
       const counterBot = isFutures
         ? (whaleBots.find((b) => b.id !== chosenWhale.id) ?? retailBot)
