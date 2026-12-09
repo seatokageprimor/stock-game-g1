@@ -346,6 +346,7 @@ export class MarketMakerBot {
         const w = this.getOrCreateWhaleState(symbol, b);
         w.phase = 'DUMP';
         w.ticksLeft = 90;
+        w.panicTicks = 90;
         w.bias = -1;
         w.standDownToday = false;
         w.standDownPrice = 0;

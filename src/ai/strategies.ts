@@ -20,7 +20,8 @@ export type DiagReason =
   | 'HARD_STOP_ALL'
   | 'HARD_STOP_HALF'
   | 'SKIP_SYMBOL_COOLDOWN'
-  | 'NEWS_DAY_SWEEP';
+  | 'NEWS_DAY_SWEEP'
+  | 'SKIP_HEDGE_ONLY';
 
 export interface WhaleState {
   accountId: string;
@@ -40,6 +41,8 @@ export interface WhaleState {
   cooldownUntilDay?: number;
   /** 上一個 tick 的部位張數，用來判斷「這一檔剛出清」。 */
   lastQty?: number;
+  /** 金融海嘯強制 DUMP 剩餘 tick 數。 */
+  panicTicks?: number;
 }
 
 export interface StrategyContext {
@@ -1140,6 +1143,11 @@ export async function executeMomentumWhaleStrategy(
   const isFutures = market.isFuturesSymbol(symbol);
   const isForeignHf = bot.group === 'FOREIGN';
 
+  if (isFutures && isForeignHf) {
+    ctx.recordDiag(symbol, bot.id, 'SKIP_HEDGE_ONLY');
+    return;
+  }
+
   if (isFutures && (await protectFuturesMargin(ctx, bot, symbol))) {
     return;
   }
@@ -1293,7 +1301,11 @@ export async function executeMomentumWhaleStrategy(
 
   w.ticksLeft--;
 
-  if (needsDeleverage && qty !== 0) {
+  if (w.panicTicks && w.panicTicks > 0) {
+    w.panicTicks--;
+    w.phase = 'DUMP';
+    w.ticksLeft = Math.max(w.ticksLeft, 5);
+  } else if (needsDeleverage && qty !== 0) {
     w.phase = qty > 0 ? 'DUMP' : 'PUMP';
     w.ticksLeft = 30;
   } else if (sentiment.fearIndex > 72 && qty > 0 && newsBias <= 0.2) {
