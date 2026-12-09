@@ -26,6 +26,8 @@ interface InternalAccount {
   maxDrawdownPct: number;
   closedTrades: ClosedTradeRecord[];
   equityHistory: DailyEquityPoint[];
+  /** 不淮現金變負數（主力大戶用）：買單只能花手上現金。 */
+  allowNegativeCash?: boolean;
 }
 
 interface PriceBounds {
@@ -63,7 +65,8 @@ export class AccountManager {
     tier: TraderTier,
     initialCash: number,
     leverage = 2,
-    creditLimit = 0
+    creditLimit = 0,
+    allowNegativeCash = true
   ): AccountState {
     this.accounts.set(accountId, {
       accountId,
@@ -81,6 +84,7 @@ export class AccountManager {
       maxDrawdownPct: 0,
       closedTrades: [],
       equityHistory: [{ day: 0, equity: Math.round(initialCash), realizedPnl: 0, dailyPnl: 0 }],
+      allowNegativeCash,
     });
     return this.getAccountState(accountId);
   }
@@ -600,6 +604,14 @@ export class AccountManager {
     const isPureCloseBuy = side === 'BUY' && currentQty + pendingBuyQty + quantity <= 0;
     const isPureCloseSell = side === 'SELL' && currentQty - pendingSellQty - quantity >= 0;
 
+    // 主力大戶（allowNegativeCash=false）買單只能用手上現金，含尚未成交的買單，
+    // 現金不夠就只淮先賣股，不淮融資買到負數。
+    if (side === 'BUY' && !isPureCloseBuy && acc.allowNegativeCash === false) {
+      let pendingBuyNotionalTotal = 0;
+      for (const p of bySymbolPending.values()) pendingBuyNotionalTotal += p.buyNotional;
+      if (acc.cash < orderValue + estCostBuffer + pendingBuyNotionalTotal) return false;
+    }
+
     if (isPureCloseBuy || isPureCloseSell) {
       if (orderType === 'MARKET') {
         const worstCloseLoss = isPureCloseBuy
@@ -821,6 +833,10 @@ export class AccountManager {
 
   importRawAccount(raw: InternalAccount): void {
     const cloned = structuredClone(raw);
+    const existingAccount = this.accounts.get(cloned.accountId);
+    if (cloned.allowNegativeCash === undefined && existingAccount) {
+      cloned.allowNegativeCash = existingAccount.allowNegativeCash;
+    }
     cloned.initialCash = Number.isFinite(cloned.initialCash) ? cloned.initialCash : cloned.cash;
     cloned.totalFeesPaid = Number.isFinite(cloned.totalFeesPaid) ? cloned.totalFeesPaid : 0;
     cloned.totalTaxPaid = Number.isFinite(cloned.totalTaxPaid) ? cloned.totalTaxPaid : 0;
