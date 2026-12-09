@@ -629,7 +629,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
   /**
    * ETF 理論錨點＝ETF 昨收 × (1 + 基準指數當日漲跌幅 × 槓桿)。
-   * 錨點仍受 ETF 自己的 10% 漲跌停限制，不能無限放大。
+   * 錨點仍受 ETF 自己的漲跌停限制（原型 ±10%、正三倍 ±30%），不能無限放大。
    */
   getEtfAnchorPrice(symbol: string): number {
     const ctx = this.symbols.get(symbol);
@@ -1861,7 +1861,9 @@ export class LocalMarketAdapter implements IMarketAdapter {
     etfLeverage = 1,
     etfBenchmarkSymbol?: string
   ): void {
-    const engine = new MatchingEngine(symbol, refPrice, refPrice, false);
+    // 槓桿 ETF 的單日漲跌幅＝槓桿倍數 × 10%（正三倍＝±30%），原型 ETF 與個股維持 ±10%。
+    const limitRatio = isEtf ? 0.1 * Math.max(1, etfLeverage) : 0.1;
+    const engine = new MatchingEngine(symbol, refPrice, refPrice, false, limitRatio);
     engine.setCallAuctionMode(this.lastAppliedSession === 'PRE_OPEN' || this.lastAppliedSession === 'PRE_CLOSE');
     const aggregator = new CandleAggregator();
     const ob = engine.getOrderBookSnapshot();
@@ -2756,7 +2758,14 @@ export class LocalMarketAdapter implements IMarketAdapter {
       }
 
       const dayRef = savedSym.refPrice ?? savedSym.lastPrice;
-      const engine = new MatchingEngine(sym, dayRef, savedSym.lastPrice, Boolean(ctx.isFutures));
+      const limitRatio = ctx.isEtf ? 0.1 * Math.max(1, ctx.etfLeverage ?? 1) : 0.1;
+      const engine = new MatchingEngine(
+        sym,
+        dayRef,
+        savedSym.lastPrice,
+        Boolean(ctx.isFutures),
+        limitRatio
+      );
       engine.setCallAuctionMode(restoredSession === 'PRE_OPEN' || restoredSession === 'PRE_CLOSE');
       const aggregator = new CandleAggregator();
       aggregator.loadAll(savedSym.aggregatorData);

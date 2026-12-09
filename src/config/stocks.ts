@@ -393,12 +393,14 @@ export const DEFAULT_STOCKS: StockConfig[] = [
     epsGrowthRate: 0.0026,
   },
   // 老大 12-09 定：新增兩檔大盤 ETF（原型 1 倍／正三倍 3 倍）。
+  // 12-09 晚改：不用真實 ETF 代號與名稱，改成寶島大盤五十／寶島大盤正三倍；
+  // 漲跌幅依槓桿倍數放大（原型 ±10%、正三倍 ±30%，見 TickSystem.calcLimitUp）。
   // 不走個股估值邏輯：價格由自營商造市錨定「昨收 × (1 + 指數漲跌幅 × 槓桿)」，
   // 且不計入市值加權指數（避免 ETF 市值重複計入大盤）。
   // 股本張數刻意做小，只是讓流動性深度與庫存上限有依據。
   {
-    symbol: '0050',
-    name: '台灣大盤原型ETF',
+    symbol: 'TW50',
+    name: '寶島大盤五十 ETF',
     sector: 'FINANCE',
     refPrice: 100,
     totalCapitalLots: 40_000,
@@ -419,8 +421,8 @@ export const DEFAULT_STOCKS: StockConfig[] = [
     etfBenchmarkSymbol: INDEX_SYMBOL,
   },
   {
-    symbol: '00631L',
-    name: '台灣大盤正三倍ETF',
+    symbol: 'TW3L',
+    name: '寶島大盤正三倍 ETF',
     sector: 'FINANCE',
     refPrice: 50,
     totalCapitalLots: 30_000,

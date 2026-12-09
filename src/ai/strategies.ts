@@ -95,8 +95,8 @@ const TARGET_DAILY_TURNOVER_5X: Record<string, number> = {
   '1017': 0.0500,
   '1018': 0.0350,
   // 大盤 ETF 成交量目標（張數周轉率），讓散戶真的會去追這兩檔
-  '0050': 0.1000,
-  '00631L': 0.1500,
+  'TW50': 0.1000,
+  'TW3L': 0.1500,
 };
 
 export function calcTickVolumeBudget(

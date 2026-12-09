@@ -59,25 +59,29 @@ export class TickSystem {
 
   /**
    * 計算當日漲停價
+   * `limitRatio` 為單日漲跌幅上限（0.1＝±10%）；槓桿 ETF 依槓桿倍數放大，
+   * 例如正三倍 ETF 為 ±30%。期貨固定 10%，不受此參數影響。
    */
-  static calcLimitUp(refPrice: number, isFutures = false): number {
+  static calcLimitUp(refPrice: number, isFutures = false, limitRatio = 0.1): number {
     if (isFutures) {
       return Math.floor(refPrice * 1.1);
     }
-    const rawMaxCents = Math.floor(Math.round(refPrice * 110));
+    const factorCents = Math.round((1 + limitRatio) * 100);
+    const rawMaxCents = Math.floor(Math.round(refPrice * factorCents));
     const rawMax = rawMaxCents / 100;
     const tickCents = Math.round(this.getTickSize(rawMax, false) * 100);
     return (Math.floor(rawMaxCents / tickCents) * tickCents) / 100;
   }
 
   /**
-   * 計算當日跌停價
+   * 計算當日跌停價（`limitRatio` 同上，正三倍 ETF 為 ±30%）
    */
-  static calcLimitDown(refPrice: number, isFutures = false): number {
+  static calcLimitDown(refPrice: number, isFutures = false, limitRatio = 0.1): number {
     if (isFutures) {
       return Math.ceil(refPrice * 0.9);
     }
-    const rawMinCents = Math.ceil(Math.round(refPrice * 90));
+    const factorCents = Math.round((1 - limitRatio) * 100);
+    const rawMinCents = Math.ceil(Math.round(refPrice * factorCents));
     const rawMin = rawMinCents / 100;
     const tickCents = Math.round(this.getTickSize(rawMin, false) * 100);
     return (Math.ceil(rawMinCents / tickCents) * tickCents) / 100;

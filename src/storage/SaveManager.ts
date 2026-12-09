@@ -16,6 +16,11 @@ export class SaveManager {
     'stock_game_g1_save_v5',
   ];
   static readonly CURRENT_VERSION = 8;
+  /** 舊存檔的 ETF 代號 → 現在代號（12-09 改名，讀檔時整份換掉，舊倉位不會掉）。 */
+  private static readonly LEGACY_SYMBOL_ALIASES: Record<string, string> = {
+    '0050': 'TW50',
+    '00631L': 'TW3L',
+  };
   private static memoryFallback: string | null = null;
 
   static save(market: LocalMarketAdapter, ecoState?: EcosystemSnapshotState): void {
@@ -126,8 +131,18 @@ export class SaveManager {
 
     return {
       version: this.CURRENT_VERSION,
-      snapshot: migratedSnapshot,
+      snapshot: this.remapLegacySymbols(migratedSnapshot),
     };
+  }
+
+  /** 舊存檔裡仍寫著 0050／00631L，整份 JSON 換成新代號（只換完整字串，不動內文）。 */
+  private static remapLegacySymbols<T>(snapshot: T): T {
+    const json = JSON.stringify(snapshot);
+    let remapped = json;
+    for (const [legacy, current] of Object.entries(this.LEGACY_SYMBOL_ALIASES)) {
+      remapped = remapped.split(`"${legacy}"`).join(`"${current}"`);
+    }
+    return remapped === json ? snapshot : (JSON.parse(remapped) as T);
   }
 
   static load(): SaveDataV8 | null {

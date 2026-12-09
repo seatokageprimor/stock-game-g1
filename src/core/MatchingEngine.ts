@@ -38,21 +38,30 @@ export class MatchingEngine {
   private lastPrice: number;
   private limitUp: number;
   private limitDown: number;
+  /** 單日漲跌幅上限（0.1＝±10%）；槓桿 ETF 由 LocalMarketAdapter 依槓桿倍數放大。 */
+  readonly limitRatio: number;
   private seq = 0;
   private callAuctionMode = false;
   private lastSimulatedQuote: CallAuctionQuote | null = null;
 
-  constructor(symbol: string, refPrice: number, currentLastPrice?: number, isFutures = false) {
+  constructor(
+    symbol: string,
+    refPrice: number,
+    currentLastPrice?: number,
+    isFutures = false,
+    limitRatio = 0.1
+  ) {
     this.symbol = symbol;
     this.isFutures = isFutures;
+    this.limitRatio = isFutures ? 0.1 : limitRatio;
     const safeRef = Number.isFinite(refPrice) && refPrice > 0 ? refPrice : 100;
     this.refPrice = safeRef;
     this.lastPrice =
       currentLastPrice !== undefined && Number.isFinite(currentLastPrice) && currentLastPrice > 0
         ? currentLastPrice
         : safeRef;
-    this.limitUp = TickSystem.calcLimitUp(safeRef, this.isFutures);
-    this.limitDown = TickSystem.calcLimitDown(safeRef, this.isFutures);
+    this.limitUp = TickSystem.calcLimitUp(safeRef, this.isFutures, this.limitRatio);
+    this.limitDown = TickSystem.calcLimitDown(safeRef, this.isFutures, this.limitRatio);
   }
 
   getRefPrice(): number {
@@ -227,8 +236,8 @@ export class MatchingEngine {
     const nextRef = TickSystem.snapPrice(this.lastPrice, this.isFutures);
     this.refPrice = nextRef;
     this.lastPrice = nextRef;
-    this.limitUp = TickSystem.calcLimitUp(nextRef, this.isFutures);
-    this.limitDown = TickSystem.calcLimitDown(nextRef, this.isFutures);
+    this.limitUp = TickSystem.calcLimitUp(nextRef, this.isFutures, this.limitRatio);
+    this.limitDown = TickSystem.calcLimitDown(nextRef, this.isFutures, this.limitRatio);
 
     return {
       refPrice: this.refPrice,
@@ -242,8 +251,8 @@ export class MatchingEngine {
     const safe = TickSystem.snapPrice(Math.max(1, price), this.isFutures);
     this.refPrice = safe;
     this.lastPrice = safe;
-    this.limitUp = TickSystem.calcLimitUp(safe, this.isFutures);
-    this.limitDown = TickSystem.calcLimitDown(safe, this.isFutures);
+    this.limitUp = TickSystem.calcLimitUp(safe, this.isFutures, this.limitRatio);
+    this.limitDown = TickSystem.calcLimitDown(safe, this.isFutures, this.limitRatio);
     this.bids = [];
     this.asks = [];
     this.stopOrders = [];
