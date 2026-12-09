@@ -1590,10 +1590,13 @@ export async function executeRetailSwarmStrategy(
   const avg = pos?.averageEntryPrice ?? ob.lastPrice;
   const pnlPct = inv !== 0 ? ((ob.lastPrice - avg) / avg) * Math.sign(inv) : 0;
 
-  const retailFloatCapRatio = capTier === 'SMALL' ? 0.08 : capTier === 'MID' ? 0.03 : 0.015;
+  // 12-09 老大修：散戶張數與出手頻率都要跟個股流動性掛鉤。
+  // 以前每檔都固定 1~5 張、每 tick 都出手，小股票一天被兩個散戶帳號吃掉 1,500 張直接拉到漲停。
+  // 現在用該股每 tick 的量能預算（流通張數 × 目標周轉率 ÷ 1200）當上限，散戶一個帳號只吃 30%。
+  const retailFloatCapRatio = capTier === 'SMALL' ? 0.03 : capTier === 'MID' ? 0.02 : 0.012;
   const maxRetailPos = isFutures
     ? 250
-    : Math.max(250, Math.min(6_000, Math.round(floatLots * retailFloatCapRatio)));
+    : Math.max(50, Math.min(6_000, Math.round(floatLots * retailFloatCapRatio)));
 
   const sentiment = market.getMarketSentiment();
   const isPanic = sentiment.fearIndex >= 68;
@@ -1604,13 +1607,22 @@ export async function executeRetailSwarmStrategy(
   const isDip = style === 'DIP';
   const isMomentum = style === 'MOMENTUM';
 
-  const r1 = rng.next();
-  const retailMicroTake = isPanic || isFomo
-    ? (r1 < 0.45 ? 1 : r1 < 0.78 ? 2 : r1 < 0.93 ? 3 : r1 < 0.98 ? 4 : 5)
-    : (r1 < 0.55 ? 1 : r1 < 0.85 ? 2 : 3);
+  const tickBudget = calcTickVolumeBudget(
+    symbol,
+    floatLots,
+    isFutures,
+    newsBias,
+    changePct,
+    sentiment.fearIndex
+  );
+  const expectedPerTick = Math.max(0.01, tickBudget * 0.3 * (isPanic || isFomo ? 1.5 : 1));
+  const fireProb = Math.min(0.95, expectedPerTick);
+  const clipQty = Math.max(1, Math.round(expectedPerTick / fireProb));
+  const drawClip = (mult = 1): number =>
+    Math.max(1, Math.round(clipQty * mult * (0.6 + rng.next() * 0.8)));
 
-  const r2 = rng.next();
-  const retailQueueQty = r2 < 0.50 ? 1 : r2 < 0.82 ? 2 : 3;
+  const retailMicroTake = drawClip();
+  const retailQueueQty = drawClip(1.2);
 
   const isAtCap = Math.abs(inv) >= maxRetailPos;
   const isLowBuyingPower = acc.buyingPower < 50_000_000;
@@ -1624,6 +1636,11 @@ export async function executeRetailSwarmStrategy(
         await ctx.safeTakeOrder(bot.id, symbol, closeSide, bestOpp.price, qty, bot.traderTier);
       }
     }
+    return;
+  }
+
+  // 量能不足的 tick 直接休息：大股票幾乎每 tick 都過，小股票只有三、四成才出手。
+  if (rng.next() > fireProb) {
     return;
   }
 
@@ -1829,17 +1846,28 @@ export async function executeRetailMobStrategy(
   const inv = acc.positions[symbol]?.quantity ?? 0;
   const maxLong = Math.max(300, Math.round(floatLots * 0.012));
 
-  // 1) 被動外資式五檔：上下各五層、每層 1~3 張
+  // 12-09 老大修：散戶大軍同樣依流動性縮放。以前每檔都吃 1~6 張、五檔每層 1~3 張，
+  // 小股票一天被這隻吃 2,300 張直接鎖漲停；現在一檔股票只能吃它每 tick 量能的 40%。
+  const sentiment = market.getMarketSentiment();
+  const tickBudget = calcTickVolumeBudget(symbol, floatLots, false, 0, 0, sentiment.fearIndex);
+  const expectedPerTick = Math.max(0.01, tickBudget * 0.4);
+  const bookLot = Math.max(1, Math.round(expectedPerTick / 5));
+  const takeQty = Math.max(1, Math.round(expectedPerTick));
+  const takeProb = Math.min(0.9, expectedPerTick / takeQty);
+  const drawBookQty = (): number => 1 + Math.floor(rng.next() * bookLot);
+  const drawTakeQty = (): number => Math.max(1, Math.round(takeQty * (0.6 + rng.next() * 0.8)));
+
+  // 1) 被動外資式五檔：上下各五層，每層張數照流動性
   if (rng.next() < 0.85) {
     let bidP = TickSystem.stepDown(ob.lastPrice, false);
     let askP = TickSystem.stepUp(ob.lastPrice, false);
     for (let lvl = 0; lvl < 5; lvl++) {
       if (inv < maxLong && TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, false)) {
-        const q = 1 + Math.floor(rng.next() * 3);
+        const q = drawBookQty();
         await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidP, q, false, q, bot.traderTier);
       }
       if (inv > 0 && TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, false)) {
-        const q = 1 + Math.floor(rng.next() * 3);
+        const q = drawBookQty();
         await ctx.placeSplitBookOrders(bot.id, symbol, 'SELL', askP, q, false, q, bot.traderTier);
       }
       bidP = TickSystem.stepDown(bidP, false);
@@ -1847,19 +1875,19 @@ export async function executeRetailMobStrategy(
     }
   }
 
-  // 2) 無腦主動：不管價格，55% 機率隨機挑一邊吃 1~6 張
-  if (rng.next() < 0.55) {
+  // 2) 無腦主動：不管價格，照量能機率隨機挑一邊吃
+  if (rng.next() < takeProb) {
     const wantBuy = inv <= 0 ? true : rng.next() < 0.5;
     const best = wantBuy ? ob.asks[0] : ob.bids[0];
     if (!best || best.price <= 0) return;
     if (wantBuy) {
       if (inv >= maxLong) return;
       const afford = Math.floor(acc.buyingPower / (best.price * 1000));
-      const qty = Math.min(1 + Math.floor(rng.next() * 6), maxLong - inv, Math.max(0, afford));
+      const qty = Math.min(drawTakeQty(), maxLong - inv, Math.max(0, afford));
       if (qty > 0) await ctx.safeTakeOrder(bot.id, symbol, 'BUY', best.price, qty, bot.traderTier);
     } else {
       if (inv <= 0) return;
-      const qty = Math.min(1 + Math.floor(rng.next() * 6), inv);
+      const qty = Math.min(drawTakeQty(), inv);
       if (qty > 0) await ctx.safeTakeOrder(bot.id, symbol, 'SELL', best.price, qty, bot.traderTier);
     }
   }
