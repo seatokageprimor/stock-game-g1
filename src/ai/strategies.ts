@@ -94,6 +94,9 @@ const TARGET_DAILY_TURNOVER_5X: Record<string, number> = {
   '1016': 0.0450,
   '1017': 0.0500,
   '1018': 0.0350,
+  // 大盤 ETF 成交量目標（張數周轉率），讓散戶真的會去追這兩檔
+  '0050': 0.1000,
+  '00631L': 0.1500,
 };
 
 export function calcTickVolumeBudget(
@@ -223,7 +226,7 @@ export async function executeActiveEtfFundStrategy(
   floatLots: number
 ): Promise<void> {
   const { market, rng } = ctx;
-  if (market.isFuturesSymbol(symbol)) return;
+  if (market.isFuturesSymbol(symbol) || market.isEtfSymbol(symbol)) return;
 
   const ob = market.getOrderBook(symbol);
   const capTier = market.getStockCapTier(symbol);
@@ -416,6 +419,7 @@ export async function executeCtaTrendFundStrategy(
   auctionMode = false
 ): Promise<void> {
   const { market, rng } = ctx;
+  if (market.isEtfSymbol(symbol)) return;
   const isFutures = market.isFuturesSymbol(symbol);
 
   if (isFutures && (await protectFuturesMargin(ctx, bot, symbol))) {
@@ -551,7 +555,7 @@ export async function executeOvernightDayTraderStrategy(
   floatLots: number
 ): Promise<void> {
   const { market, rng } = ctx;
-  if (market.isFuturesSymbol(symbol)) return;
+  if (market.isFuturesSymbol(symbol) || market.isEtfSymbol(symbol)) return;
 
   const ob = market.getOrderBook(symbol);
   const capTier = market.getStockCapTier(symbol);
@@ -665,7 +669,7 @@ export async function executePassiveLongFundStrategy(
   floatLots: number
 ): Promise<void> {
   const { market, rng } = ctx;
-  if (market.isFuturesSymbol(symbol)) return;
+  if (market.isFuturesSymbol(symbol) || market.isEtfSymbol(symbol)) return;
 
   const ob = market.getOrderBook(symbol);
   const capTier = market.getStockCapTier(symbol);
@@ -803,6 +807,86 @@ export async function executeFuturesMarketMakerStrategy(
   }
 }
 
+/**
+ * 大盤 ETF 專職造市（老大 12-09 定）：
+ * 以「昨收 × (1 + 指數漲跌幅 × 槓桿)」為錨點，上下各鋪五檔；
+ * 庫存偏多就把報價中心下移、買單縮量、賣單放大，偏空則相反。
+ * ETF 繞過 levelHealth，價格才能跟著大盤即時跳動。
+ */
+async function executePropDealerEtfMarketMaking(
+  ctx: StrategyContext,
+  bot: BotProfile,
+  symbol: string,
+  liqScale: number
+): Promise<void> {
+  const { market, rng } = ctx;
+  const params = market.getMarketMakerParams(symbol);
+  const anchor = market.getEtfAnchorPrice(symbol);
+  if (anchor <= 0) return;
+
+  const ob = market.getOrderBook(symbol);
+  const tickSize = TickSystem.getTickSize(anchor, false);
+  const inv = market.getAccountState(bot.id).positions[symbol]?.quantity ?? 0;
+  const invRatio = Math.max(-1, Math.min(1, inv / Math.max(1, params.maxInventory)));
+
+  // 庫存偏移：多單過高就把中心往下挪（inventorySkewFactor 0.4 → 最多約 2.4 檔）
+  const skewTicks = Math.round(invRatio * params.inventorySkewFactor * 6);
+  const center = TickSystem.snapPrice(anchor - skewTicks * tickSize, false);
+
+  // 主動對齊：盤中錨點離開現價 2 檔以上時，先用一張限價單吃到錨點附近，
+  // 避免「沒人交易 → ETF 卡在昨天價位」；這張單若沒吃完就留著當報價，下個 tick 會清掉。
+  const session = market.getGameClock().session;
+  const diffTicks = Math.round((anchor - ob.lastPrice) / tickSize);
+  const withinInventoryCap =
+    (anchor > ob.lastPrice ? inv < params.maxInventory : inv > -params.maxInventory);
+  if (session === 'TRADING' && withinInventoryCap && Math.abs(diffTicks) >= 2) {
+    const side: 'BUY' | 'SELL' = anchor > ob.lastPrice ? 'BUY' : 'SELL';
+    const alignQty = Math.max(1, Math.min(499, Math.round(params.baseOrderSize * 2 * liqScale)));
+    try {
+      const order = await market.placeOrder({
+        accountId: bot.id,
+        symbol,
+        side,
+        type: 'LIMIT',
+        price: anchor,
+        quantity: alignQty,
+        traderTier: bot.traderTier,
+      });
+      if (order.status === 'OPEN' || order.status === 'PARTIAL') {
+        ctx.trackPassive(symbol, order.id);
+      }
+    } catch {
+      ctx.recordDiag(symbol, bot.id, 'REJECT_OTHER');
+    }
+  }
+
+  let bidP = center;
+  let askP = center;
+  for (let lvl = 1; lvl <= 5; lvl++) {
+    bidP = TickSystem.stepDown(bidP, false);
+    askP = TickSystem.stepUp(askP, false);
+    const depthMult = 1 + (lvl - 1) * 0.18;
+
+    if (inv < params.maxInventory && TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, false)) {
+      const buyScale = Math.max(0.3, 1 - Math.max(0, invRatio) * 0.7);
+      const q = Math.max(
+        1,
+        Math.round(params.baseOrderSize * depthMult * buyScale * (0.8 + rng.next() * 0.4))
+      );
+      await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidP, q, false, q, bot.traderTier, true, true);
+    }
+
+    if (inv > -params.maxInventory && TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, false)) {
+      const sellScale = Math.max(0.3, 1 + invRatio * 0.7);
+      const q = Math.max(
+        1,
+        Math.round(params.baseOrderSize * depthMult * sellScale * (0.8 + rng.next() * 0.4))
+      );
+      await ctx.placeSplitBookOrders(bot.id, symbol, 'SELL', askP, q, false, q, bot.traderTier, true, true);
+    }
+  }
+}
+
 export async function executePropDealerStrategy(
   ctx: StrategyContext,
   bot: BotProfile,
@@ -813,6 +897,12 @@ export async function executePropDealerStrategy(
 ): Promise<void> {
   const { market, rng } = ctx;
   if (market.isFuturesSymbol(symbol)) return;
+
+  // ETF 走專職造市分支：錨定指數、庫存偏移、五檔雙邊鋪單。
+  if (market.isEtfSymbol(symbol)) {
+    await executePropDealerEtfMarketMaking(ctx, bot, symbol, liqScale);
+    return;
+  }
 
   const ob = market.getOrderBook(symbol);
   const capTier = market.getStockCapTier(symbol);
@@ -903,6 +993,7 @@ export async function executeValueInstitutionStrategy(
   if (isFutures) return;
 
   const { market, rng } = ctx;
+  if (market.isEtfSymbol(symbol)) return;
   const capTier = market.getStockCapTier(symbol);
   const capWeight = getCapTierParticipation(capTier, bot.group, bot.id, false);
 
@@ -1141,6 +1232,7 @@ export async function executeMomentumWhaleStrategy(
   floatLots: number
 ): Promise<void> {
   const { market, rng } = ctx;
+  if (market.isEtfSymbol(symbol)) return;
   const isFutures = market.isFuturesSymbol(symbol);
   const isForeignHf = bot.group === 'FOREIGN';
 
@@ -1505,6 +1597,7 @@ function buildIndexWeightBasket(
   const candidates: { symbol: string; cap: number }[] = [];
   for (const inst of market.getSelectableInstruments()) {
     if (inst.isIndex || inst.isFutures) continue;
+    if (market.isEtfSymbol(inst.symbol)) continue;
     const val = market.getStockValuation(inst.symbol);
     const ob = market.getOrderBook(inst.symbol);
     const px = ob.isSimulated && ob.simulatedPrice !== undefined ? ob.simulatedPrice : ob.lastPrice;
@@ -1693,7 +1786,7 @@ export async function executeRetailSwarmStrategy(
   const pos = acc.positions[symbol];
   const inv = pos?.quantity ?? 0;
   const avg = pos?.averageEntryPrice ?? ob.lastPrice;
-  const pnlPct = inv !== 0 ? ((ob.lastPrice - avg) / avg) * Math.sign(inv) : 0;
+  let pnlPct = inv !== 0 ? ((ob.lastPrice - avg) / avg) * Math.sign(inv) : 0;
 
   // 12-09 老大修：散戶張數與出手頻率都要跟個股流動性掛鉤。
   // 以前每檔都固定 1~5 張、每 tick 都出手，小股票一天被兩個散戶帳號吃掉 1,500 張直接拉到漲停。
@@ -1703,7 +1796,13 @@ export async function executeRetailSwarmStrategy(
   const sentiment = market.getMarketSentiment();
   const isPanic = sentiment.fearIndex >= 68;
   const isFomo = sentiment.fearIndex <= 24;
-  const changePct = refPrice > 0 ? (ob.lastPrice - refPrice) / refPrice : 0;
+  let changePct = refPrice > 0 ? (ob.lastPrice - refPrice) / refPrice : 0;
+  // 3 倍 ETF 的日波動是大盤 3 倍：散戶停利／追價門檻放寬 1.5 倍（等效縮小感知幅度），
+  // 不然 1% 的盤中雜訊就會被洗掉。
+  if (market.getEtfInfo(symbol)?.leverage === 3) {
+    pnlPct *= 1 / 1.5;
+    changePct *= 1 / 1.5;
+  }
   // 老大 12-09 定：散戶拆兩批。抄底派跌時買、漲時賣；追高殺低派大漲跟單、殺深了賣低點。
   const style = bot.retailStyle ?? 'MIXED';
   const isDip = style === 'DIP';
@@ -1939,7 +2038,7 @@ export async function executeRetailMobStrategy(
   floatLots: number
 ): Promise<void> {
   const { market, rng } = ctx;
-  if (market.isFuturesSymbol(symbol)) return;
+  if (market.isFuturesSymbol(symbol) || market.isEtfSymbol(symbol)) return;
   if (market.getGameClock().session !== 'TRADING') return;
 
   const ob = market.getOrderBook(symbol);

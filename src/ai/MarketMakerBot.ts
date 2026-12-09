@@ -23,6 +23,9 @@ import {
 
 export type { DiagReason, WhalePhase, WhaleState } from './strategies';
 
+/** 本土自營商：ETF 造市與台指期避險都由這個帳戶負責。 */
+const DEALER_ACCOUNT_ID = 'prop_dealer_1';
+
 export interface LevelHealthState {
   anchorPrice: number;
   askRemaining: number;
@@ -387,6 +390,7 @@ export class MarketMakerBot {
 
     if (session === 'TRADING') {
       await this.rebalanceForeignHfHedges();
+      await this.rebalanceDealerEtfHedge();
       for (const bot of bots) {
         if (bot.strategy === 'INDEX_PAIR_ARB') {
           await executeIndexPairArbStrategy(this.strategyCtx, bot);
@@ -456,6 +460,65 @@ export class MarketMakerBot {
           this.recordRejectError(FUTURES_SYMBOL, bot.id, err);
           break;
         }
+      }
+    }
+  }
+
+  /**
+   * 自營商 ETF 庫存避險（老大 12-09 定）：
+   * 等效大盤曝險 = 張數 × 現價 × 槓桿 × 1000，用反向台指期壓回 0。
+   * 目標口數上限 ±5,000，差 3 口或 5% 才補單；保證金吃緊時先不補。
+   */
+  private async rebalanceDealerEtfHedge(): Promise<void> {
+    const etfSymbols = this.market.getRegisteredSymbols().filter((s) => s.isEtf);
+    if (etfSymbols.length === 0) return;
+
+    const state = this.market.getAccountState(DEALER_ACCOUNT_ID);
+    let exposure = 0;
+    for (const inst of etfSymbols) {
+      const qty = state.positions[inst.symbol]?.quantity ?? 0;
+      if (qty === 0) continue;
+      const ob = this.market.getOrderBook(inst.symbol);
+      if (ob.lastPrice <= 0) continue;
+      const leverage = inst.etfLeverage ?? 1;
+      exposure += qty * 1000 * ob.lastPrice * leverage;
+    }
+
+    const futOb = this.market.getOrderBook(FUTURES_SYMBOL);
+    if (futOb.lastPrice <= 0) return;
+
+    const rawTarget = -Math.round(exposure / (futOb.lastPrice * FUTURES_MULTIPLIER));
+    const target = Math.max(-5_000, Math.min(5_000, rawTarget));
+    const futPos = state.positions[FUTURES_SYMBOL];
+    const current = futPos?.quantity ?? 0;
+    const delta = target - current;
+    const deadband = Math.max(3, Math.round(Math.abs(target) * 0.05));
+    if (Math.abs(delta) < deadband) return;
+
+    // 保證金已經很緊就先別補，避免跟斷頭保護互相打架。
+    if (futPos?.initialMargin && futPos.initialMargin > 0) {
+      const remaining = futPos.initialMargin + futPos.unrealizedPnl;
+      if (remaining < futPos.initialMargin * 0.6) return;
+    }
+
+    const bot = this.market.getBotProfiles().find((b) => b.id === DEALER_ACCOUNT_ID);
+    let remaining = Math.min(499, Math.abs(delta));
+    const side: 'BUY' | 'SELL' = delta > 0 ? 'BUY' : 'SELL';
+    while (remaining > 0) {
+      const chunk = Math.min(499, remaining);
+      try {
+        await this.market.placeOrder({
+          accountId: DEALER_ACCOUNT_ID,
+          symbol: FUTURES_SYMBOL,
+          side,
+          type: 'MARKET',
+          quantity: chunk,
+          traderTier: bot?.traderTier ?? 'INSTITUTIONAL',
+        });
+        remaining -= chunk;
+      } catch (err) {
+        this.recordRejectError(FUTURES_SYMBOL, DEALER_ACCOUNT_ID, err);
+        break;
       }
     }
   }
@@ -807,7 +870,11 @@ export class MarketMakerBot {
       if (limitOb.lastPrice <= limitOb.limitDown && side === 'BUY') return;
     }
 
-    if (!this.market.isFuturesSymbol(symbol) && isPostOnly) {
+    // ETF 繞過價位血條與「不得貼現價」的閘門，報價才會跟著指數跳；
+    // 交叉風險交給 postOnly 由撮合引擎擋掉。
+    const isEtf = this.market.isEtfSymbol(symbol);
+
+    if (!isEtf && !this.market.isFuturesSymbol(symbol) && isPostOnly) {
       const ob = this.market.getOrderBook(symbol);
 
       if (side === 'BUY' && price >= ob.lastPrice) {
@@ -884,6 +951,10 @@ export class MarketMakerBot {
   ): BotProfile | undefined {
     const rng = this.market.rng;
     const bots = this.market.getBotProfiles();
+    // ETF 流動性一律由自營商提供（老大 12-09 定）。
+    if (this.market.isEtfSymbol(symbol)) {
+      return bots.find((b) => b.id === DEALER_ACCOUNT_ID);
+    }
     const passiveSide: 'BUY' | 'SELL' = takerSide === 'BUY' ? 'SELL' : 'BUY';
     const symMap = this.passiveBookBySymbol.get(symbol);
 
@@ -1056,6 +1127,69 @@ export class MarketMakerBot {
     await this.maybeLockLimit(accountId, symbol, beforeOb);
   }
 
+  /**
+   * ETF 主動單：照真實委託簿逐層吃，吃到錨點附近就停；簿上沒量才補市價單。
+   * 不吃 levelHealth，所以成交價會跟著自營商的造市報價即時跳動。
+   */
+  private async executeEtfTakeOrder(
+    accountId: string,
+    symbol: string,
+    side: 'BUY' | 'SELL',
+    quantity: number,
+    traderTier: TraderTier
+  ): Promise<void> {
+    let remaining = Math.max(1, Math.round(quantity));
+    let levels = 0;
+    while (remaining > 0 && levels < 6) {
+      const ob = this.market.getOrderBook(symbol);
+      const opp = side === 'BUY' ? ob.asks : ob.bids;
+      const level = opp[0];
+      if (!level || !(level.price > 0) || level.visibleQuantity <= 0) break;
+
+      const takeQty = Math.min(remaining, 499, Math.max(1, level.visibleQuantity));
+      let filled = 0;
+      try {
+        const order = await this.market.placeOrder({
+          accountId,
+          symbol,
+          side,
+          type: 'LIMIT',
+          price: level.price,
+          quantity: takeQty,
+          traderTier,
+        });
+        filled = order.filledQuantity;
+        if (order.status === 'OPEN' || order.status === 'PARTIAL') {
+          await this.market.cancelOrder(order.id);
+        }
+      } catch (err) {
+        this.recordRejectError(symbol, accountId, err);
+        break;
+      }
+      if (filled <= 0) break;
+      remaining -= filled;
+      levels++;
+    }
+
+    if (remaining > 0) {
+      try {
+        const order = await this.market.placeOrder({
+          accountId,
+          symbol,
+          side,
+          type: 'MARKET',
+          quantity: Math.min(499, remaining),
+          traderTier,
+        });
+        if (order.status === 'OPEN' || order.status === 'PARTIAL') {
+          await this.market.cancelOrder(order.id);
+        }
+      } catch (err) {
+        this.recordRejectError(symbol, accountId, err);
+      }
+    }
+  }
+
   private async executeTakeOrder(
     accountId: string,
     symbol: string,
@@ -1065,6 +1199,12 @@ export class MarketMakerBot {
     traderTier: TraderTier
   ): Promise<void> {
     if (quantity <= 0) return;
+
+    // ETF 直接吃委託簿上的真實掛單，不跑 levelHealth 的鎖價累積。
+    if (this.market.isEtfSymbol(symbol)) {
+      await this.executeEtfTakeOrder(accountId, symbol, side, quantity, traderTier);
+      return;
+    }
 
     if (this.isLimitMove(symbol)) {
       await this.placeMarketOrder(accountId, symbol, side, quantity, traderTier);

@@ -82,6 +82,9 @@ interface SymbolContext {
   /** 最近兩次財報（月營收／季報）的驚喜度，季報方向會參考它。 */
   reportSurprises?: number[];
   isFutures?: boolean;
+  isEtf?: boolean;
+  etfLeverage?: number;
+  etfBenchmarkSymbol?: string;
 }
 
 interface SectorIndexContext {
@@ -214,6 +217,10 @@ export class LocalMarketAdapter implements IMarketAdapter {
       this.registerSymbolFromConfig(s, false);
     }
 
+    // 新局開場價隨機化（老大 12-09 定）：個股從 PE/PB 區間 25%~75% 分位抽開局倍數，
+    // 抽完再重算大盤基期除數，讓 MKTIDX 開盤仍是 20,000 點。讀檔路徑不會呼叫這裡。
+    this.randomizeOpeningPrices();
+
     this.recomputeAllIndexBaseCaps();
     this.indexRefPoints = INDEX_BASE_POINTS;
     this.indexLastPoints = INDEX_BASE_POINTS;
@@ -223,6 +230,31 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
     for (const bot of bots) {
       this.registerBot(bot);
+    }
+  }
+
+  private randomizeOpeningPrices(): void {
+    for (const ctx of this.symbols.values()) {
+      if (ctx.isFutures || ctx.isEtf) continue;
+      const f = ctx.fundamental;
+      const lo = Number.isFinite(f.minMultiple) ? f.minMultiple : 0;
+      const hi = Number.isFinite(f.maxMultiple) ? f.maxMultiple : 0;
+      if (!(hi > lo) || hi <= 0) continue;
+      const base = f.model === 'PB' ? f.bvps : f.eps;
+      if (!(base > 0)) continue;
+
+      const u = 0.25 + this.rng.next() * 0.5;
+      const mult = lo + (hi - lo) * u;
+      const initPrice = TickSystem.snapPrice(Math.max(1, base * mult), false);
+
+      ctx.engine.resetOpeningQuote(initPrice);
+      // 開局價同時當初始公平價值基準：把估值中樞（fairMultiple）搬到抽到的倍數，
+      // 這樣隔天不會突然跳回原本的 PE/PB 中樞，開局的隨機性才留得住。
+      f.fairMultiple = mult;
+      f.intrinsicValue = initPrice;
+
+      const ob = ctx.engine.getOrderBookSnapshot();
+      this.accountManager.setMarketPrice(ctx.symbol, initPrice, ob.limitUp, ob.limitDown);
     }
   }
 
@@ -337,7 +369,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     const day = this.getGameClock().tradingDay;
     const headline = '【金融海嘯】全球金融市場爆發系統性危機，恐慌賣壓全面湧現、估值全面下修';
     for (const ctx of this.symbols.values()) {
-      if (ctx.isFutures) continue;
+      if (ctx.isFutures || ctx.isEtf) continue;
       ctx.news = {
         ...ctx.news,
         headline,
@@ -369,7 +401,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     let newsSum = 0;
     let count = 0;
     for (const ctx of this.symbols.values()) {
-      if (!ctx.isFutures) {
+      if (!ctx.isFutures && !ctx.isEtf) {
         newsSum += ctx.news.sentimentScore;
         count++;
       }
@@ -444,7 +476,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     if (baseWeight <= 0) return;
 
     for (const ctx of this.symbols.values()) {
-      if (ctx.isFutures) continue;
+      if (ctx.isFutures || ctx.isEtf) continue;
       const refPrice = ctx.engine.getRefPrice();
       if (refPrice <= 0) continue;
 
@@ -475,7 +507,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
   }
 
   private grantExistingBotsHoldingsForSymbol(ctx: SymbolContext): void {
-    if (ctx.isFutures) return;
+    if (ctx.isFutures || ctx.isEtf) return;
     const refPrice = ctx.engine.getRefPrice();
     if (refPrice <= 0) return;
 
@@ -573,6 +605,46 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
   isFuturesSymbol(symbol: string): boolean {
     return symbol === FUTURES_SYMBOL || Boolean(this.symbols.get(symbol)?.isFutures);
+  }
+
+  isEtfSymbol(symbol: string): boolean {
+    return Boolean(this.symbols.get(symbol)?.isEtf);
+  }
+
+  getEtfInfo(symbol: string): {
+    symbol: string;
+    leverage: number;
+    benchmarkSymbol: string;
+    anchor: number;
+  } | null {
+    const ctx = this.symbols.get(symbol);
+    if (!ctx || !ctx.isEtf) return null;
+    return {
+      symbol,
+      leverage: ctx.etfLeverage ?? 1,
+      benchmarkSymbol: ctx.etfBenchmarkSymbol ?? INDEX_SYMBOL,
+      anchor: this.getEtfAnchorPrice(symbol),
+    };
+  }
+
+  /**
+   * ETF 理論錨點＝ETF 昨收 × (1 + 基準指數當日漲跌幅 × 槓桿)。
+   * 錨點仍受 ETF 自己的 10% 漲跌停限制，不能無限放大。
+   */
+  getEtfAnchorPrice(symbol: string): number {
+    const ctx = this.symbols.get(symbol);
+    if (!ctx) return 0;
+    if (!ctx.isEtf) return ctx.engine.getRefPrice();
+
+    const leverage = ctx.etfLeverage ?? 1;
+    const indexQuote = this.getIndexQuote(ctx.etfBenchmarkSymbol ?? INDEX_SYMBOL);
+    const indexChangePct =
+      indexQuote.refPoints > 0
+        ? (indexQuote.lastPoints - indexQuote.refPoints) / indexQuote.refPoints
+        : 0;
+    const raw = ctx.engine.getRefPrice() * (1 + indexChangePct * leverage);
+    const ob = ctx.engine.getOrderBookSnapshot(1);
+    return TickSystem.snapPrice(Math.max(ob.limitDown, Math.min(ob.limitUp, raw)), false);
   }
 
   getFuturesSettlementInfo(): {
@@ -711,7 +783,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     const impact = clampVal(event.valuationImpactPct, -0.5, 0.8);
     const bias = clampVal(event.momentumBias ?? score, -1, 1);
     for (const ctx of this.symbols.values()) {
-      if (ctx.isFutures) continue;
+      if (ctx.isFutures || ctx.isEtf) continue;
       ctx.news = {
         symbol: ctx.symbol,
         headline: event.headline,
@@ -784,7 +856,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     const secCtx = this.sectorIndices.get(sectorIndexSymbol);
     if (!secCtx) return [];
     return Array.from(this.symbols.values())
-      .filter((s) => !s.isFutures && s.sector === secCtx.meta.id)
+      .filter((s) => !s.isFutures && !s.isEtf && s.sector === secCtx.meta.id)
       .map((s) => ({ symbol: s.symbol, name: s.name }));
   }
 
@@ -863,7 +935,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     }
 
     const symCtx = this.symbols.get(trade.symbol);
-    if (symCtx) {
+    if (symCtx && !symCtx.isEtf) {
       const secIdxSym = this.sectorIdToIndexSym.get(symCtx.sector);
       if (secIdxSym) {
         const secBucket = this.initDailyFlowBucket(secIdxSym);
@@ -928,7 +1000,8 @@ export class LocalMarketAdapter implements IMarketAdapter {
     const sectorCaps = new Map<SectorId, number>();
 
     for (const ctx of this.symbols.values()) {
-      if (ctx.isFutures) continue;
+      // ETF 的市值由成分股衍生，計入會讓大盤重複加權（老大 12-09 定）。
+      if (ctx.isFutures || ctx.isEtf) continue;
       const cap = ctx.engine.getRefPrice() * ctx.weightLots;
       totalCap += cap;
       sectorCaps.set(ctx.sector, (sectorCaps.get(ctx.sector) ?? 0) + cap);
@@ -944,21 +1017,25 @@ export class LocalMarketAdapter implements IMarketAdapter {
     }
   }
 
-  private calcCurrentIndexPoints(): number {
+  /** 目前全市場現貨總市值（排除期貨與 ETF）。 */
+  private calcCurrentIndexCap(): number {
     let currentCap = 0;
     for (const ctx of this.symbols.values()) {
-      if (ctx.isFutures) continue;
-      const p = ctx.engine.getOrderBookSnapshot().lastPrice;
-      currentCap += p * ctx.weightLots;
+      if (ctx.isFutures || ctx.isEtf) continue;
+      currentCap += ctx.engine.getOrderBookSnapshot().lastPrice * ctx.weightLots;
     }
-    const raw = currentCap / this.indexBaseCap;
+    return currentCap;
+  }
+
+  private calcCurrentIndexPoints(): number {
+    const raw = this.calcCurrentIndexCap() / this.indexBaseCap;
     return Math.round(raw * 100) / 100;
   }
 
   getSimulatedIndexPoints(): number {
     let currentCap = 0;
     for (const ctx of this.symbols.values()) {
-      if (ctx.isFutures) continue;
+      if (ctx.isFutures || ctx.isEtf) continue;
       const ob = ctx.engine.getOrderBookSnapshot(1);
       const p =
         ob.isSimulated && ob.simulatedPrice !== undefined
@@ -970,24 +1047,31 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return Math.round(raw * 100) / 100;
   }
 
+  private calcCurrentSectorCap(sectorId: SectorId): number {
+    let currentCap = 0;
+    for (const ctx of this.symbols.values()) {
+      if (ctx.isFutures || ctx.isEtf) continue;
+      if (ctx.sector === sectorId) {
+        currentCap += ctx.engine.getOrderBookSnapshot().lastPrice * ctx.weightLots;
+      }
+    }
+    return currentCap;
+  }
+
   private calcCurrentSectorPoints(sectorId: SectorId): number {
     const secIdxSym = this.sectorIdToIndexSym.get(sectorId);
     if (!secIdxSym) return SECTOR_INDEX_BASE_POINTS;
     const secCtx = this.sectorIndices.get(secIdxSym);
     if (!secCtx) return SECTOR_INDEX_BASE_POINTS;
 
-    let currentCap = 0;
-    for (const ctx of this.symbols.values()) {
-      if (!ctx.isFutures && ctx.sector === sectorId) {
-        currentCap += ctx.engine.getOrderBookSnapshot().lastPrice * ctx.weightLots;
-      }
-    }
-    const raw = currentCap / secCtx.baseCap;
+    const raw = this.calcCurrentSectorCap(sectorId) / secCtx.baseCap;
     return Math.round(raw * 100) / 100;
   }
 
   private onComponentTrade(trade: Trade): void {
     if (this.isFuturesSymbol(trade.symbol)) return;
+    // ETF 不進指數，也不該污染板塊指數的成交紀錄。
+    if (this.isEtfSymbol(trade.symbol)) return;
 
     const newIndex = this.calcCurrentIndexPoints();
     this.indexLastPoints = newIndex;
@@ -1217,7 +1301,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       const highlights: string[] = [];
 
       for (const [symbol, ctx] of this.symbols.entries()) {
-        if (ctx.isFutures) continue;
+        if (ctx.isFutures || ctx.isEtf) continue;
         const beforeVal = this.getStockValuation(symbol)!;
         const prePremiumPct = beforeVal.premiumPct;
 
@@ -1272,7 +1356,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       const qHighlights: string[] = [];
 
       for (const [symbol, ctx] of this.symbols.entries()) {
-        if (ctx.isFutures) continue;
+        if (ctx.isFutures || ctx.isEtf) continue;
         const history = ctx.reportSurprises ?? [];
         const pastAvg = history.length > 0 ? history.reduce((sum, v) => sum + v, 0) / history.length : 0;
         // 前面兩次財報開得越好，這次偏多的機率越高（10%～90%）。
@@ -1320,7 +1404,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     if (newDay > 1 && newDay % 30 === 0) {
       const tpl = MACRO_RATE_TEMPLATES[Math.floor(this.rng.next() * MACRO_RATE_TEMPLATES.length)];
       for (const [symbol, ctx] of this.symbols.entries()) {
-        if (ctx.isFutures) continue;
+        if (ctx.isFutures || ctx.isEtf) continue;
         const impactPct =
           ctx.sector === 'FINANCE'
             ? tpl.financeImpactPct
@@ -1733,6 +1817,9 @@ export class LocalMarketAdapter implements IMarketAdapter {
       totalCapitalLots: s.totalCapitalLots,
       floatLots: s.floatLots,
       liquidityScore,
+      isEtf: s.isEtf,
+      etfLeverage: s.etfLeverage,
+      etfBenchmarkSymbol: s.etfBenchmarkSymbol,
     };
     const news = this.createDefaultNewsState(s.symbol, 1);
 
@@ -1749,7 +1836,10 @@ export class LocalMarketAdapter implements IMarketAdapter {
       fundamental,
       news,
       s.sector,
-      recomputeIndex
+      recomputeIndex,
+      s.isEtf ?? false,
+      s.etfLeverage ?? 1,
+      s.etfBenchmarkSymbol
     );
   }
 
@@ -1766,7 +1856,10 @@ export class LocalMarketAdapter implements IMarketAdapter {
     fundamental?: FundamentalState,
     news?: NewsSentimentState,
     sector: SectorId = 'SEMI',
-    recomputeIndex = true
+    recomputeIndex = true,
+    isEtf = false,
+    etfLeverage = 1,
+    etfBenchmarkSymbol?: string
   ): void {
     const engine = new MatchingEngine(symbol, refPrice, refPrice, false);
     engine.setCallAuctionMode(this.lastAppliedSession === 'PRE_OPEN' || this.lastAppliedSession === 'PRE_CLOSE');
@@ -1821,6 +1914,9 @@ export class LocalMarketAdapter implements IMarketAdapter {
       mmParams: defaultMm,
       fundamental: resolvedFund,
       news: news ?? this.createDefaultNewsState(symbol, 1),
+      isEtf: isEtf || resolvedFund.isEtf === true,
+      etfLeverage: etfLeverage,
+      etfBenchmarkSymbol,
     };
     this.symbols.set(symbol, symCtx);
 
@@ -1835,12 +1931,21 @@ export class LocalMarketAdapter implements IMarketAdapter {
     }
   }
 
-  getRegisteredSymbols(): { symbol: string; name: string; sector: SectorId; isFutures?: boolean }[] {
+  getRegisteredSymbols(): {
+    symbol: string;
+    name: string;
+    sector: SectorId;
+    isFutures?: boolean;
+    isEtf?: boolean;
+    etfLeverage?: number;
+  }[] {
     return Array.from(this.symbols.values()).map((s) => ({
       symbol: s.symbol,
       name: s.name,
       sector: s.sector,
       isFutures: s.isFutures,
+      isEtf: s.isEtf,
+      etfLeverage: s.etfLeverage,
     }));
   }
 
@@ -1850,6 +1955,8 @@ export class LocalMarketAdapter implements IMarketAdapter {
     isIndex: boolean;
     isSectorIndex?: boolean;
     isFutures?: boolean;
+    isEtf?: boolean;
+    etfLeverage?: number;
     sector?: SectorId;
   }[] {
     const sectorItems = SECTORS.map((sec) => ({
@@ -1866,6 +1973,8 @@ export class LocalMarketAdapter implements IMarketAdapter {
         symbol: s.symbol,
         name: s.name,
         isIndex: false,
+        isEtf: s.isEtf,
+        etfLeverage: s.etfLeverage,
         sector: s.sector,
       }));
 
@@ -2011,6 +2120,19 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
     const ctx = this.requireSymbol(orderInput.symbol);
     const unitName = ctx.isFutures ? '口數' : '張數';
+
+    // ETF 交易白名單（老大 12-09 定，22:48 收緊）：只有玩家、散戶群與本土自營商能買賣；
+    // 外資、投信、大戶、CTA 一律連賣都不能賣，免得他們把 ETF 當個股在玩。
+    if (ctx.isEtf) {
+      const group = this.resolveParticipantGroup(accountId);
+      const allowed =
+        accountId === this.defaultPlayerId ||
+        accountId === LocalMarketAdapter.SHORT_LENDER_ACCOUNT_ID ||
+        group === 'RETAIL';
+      if (!allowed) {
+        throw new OrderRejectError('OTHER', 'ETF 僅限散戶與自營商交易');
+      }
+    }
 
     if (!Number.isInteger(quantity) || quantity <= 0 || quantity > 499) {
       throw new OrderRejectError('QTY', `單筆委託${unitName}必須為 1 至 499 的整數`);
@@ -2327,6 +2449,8 @@ export class LocalMarketAdapter implements IMarketAdapter {
     indexData: {
       refPoints: number;
       lastPoints: number;
+      /** 新局開場價隨機化後，大盤基期除數必須跟著存；舊存檔沒有這個欄位。 */
+      baseCap?: number;
       aggregatorData: ReturnType<CandleAggregator['exportAll']>;
     };
     sectorIndexData: Record<
@@ -2334,6 +2458,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       {
         refPoints: number;
         lastPoints: number;
+        baseCap?: number;
         aggregatorData: ReturnType<CandleAggregator['exportAll']>;
       }
     >;
@@ -2380,6 +2505,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       {
         refPoints: number;
         lastPoints: number;
+        baseCap: number;
         aggregatorData: ReturnType<CandleAggregator['exportAll']>;
       }
     > = {};
@@ -2387,6 +2513,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       sectorIndexData[idxSym] = {
         refPoints: secCtx.refPoints,
         lastPoints: secCtx.lastPoints,
+        baseCap: secCtx.baseCap,
         aggregatorData: secCtx.aggregator.exportAll(),
       };
     }
@@ -2432,6 +2559,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       indexData: {
         refPoints: this.indexRefPoints,
         lastPoints: this.indexLastPoints,
+        baseCap: this.indexBaseCap,
         aggregatorData: this.indexAggregator.exportAll(),
       },
       nationalFundState: {
@@ -2476,6 +2604,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     indexData?: {
       refPoints: number;
       lastPoints: number;
+      baseCap?: number;
       aggregatorData: ReturnType<CandleAggregator['exportAll']>;
     };
     sectorIndexData?: Record<
@@ -2483,6 +2612,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       {
         refPoints: number;
         lastPoints: number;
+        baseCap?: number;
         aggregatorData: ReturnType<CandleAggregator['exportAll']>;
       }
     >;
@@ -2649,6 +2779,13 @@ export class LocalMarketAdapter implements IMarketAdapter {
     if (data.indexData) {
       this.indexRefPoints = data.indexData.refPoints;
       this.indexLastPoints = data.indexData.lastPoints;
+      const savedBaseCap = data.indexData.baseCap;
+      if (typeof savedBaseCap === 'number' && Number.isFinite(savedBaseCap) && savedBaseCap > 0) {
+        this.indexBaseCap = savedBaseCap;
+      } else if (data.indexData.lastPoints > 0) {
+        // 舊存檔沒有存基期除數：用讀檔當下的總市值反推，避免指數點位跳掉。
+        this.indexBaseCap = this.calcCurrentIndexCap() / data.indexData.lastPoints;
+      }
       this.indexAggregator.loadAll(data.indexData.aggregatorData);
     } else {
       this.indexLastPoints = this.calcCurrentIndexPoints();
@@ -2683,6 +2820,12 @@ export class LocalMarketAdapter implements IMarketAdapter {
       if (savedSec) {
         secCtx.refPoints = savedSec.refPoints;
         secCtx.lastPoints = savedSec.lastPoints;
+        const savedBaseCap = savedSec.baseCap;
+        if (typeof savedBaseCap === 'number' && Number.isFinite(savedBaseCap) && savedBaseCap > 0) {
+          secCtx.baseCap = savedBaseCap;
+        } else if (savedSec.lastPoints > 0) {
+          secCtx.baseCap = this.calcCurrentSectorCap(secCtx.meta.id) / savedSec.lastPoints;
+        }
         secCtx.aggregator.loadAll(savedSec.aggregatorData);
       } else {
         secCtx.lastPoints = this.calcCurrentSectorPoints(secCtx.meta.id);

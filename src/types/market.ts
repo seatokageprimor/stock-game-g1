@@ -45,6 +45,12 @@ export interface FundamentalState {
   totalCapitalLots: number;
   floatLots: number;
   liquidityScore: number;
+  /** 大盤 ETF：true 時不計入市值加權指數、不受血條鎖價、僅散戶與自營商可買進。 */
+  isEtf?: boolean;
+  /** ETF 槓桿倍數（原型 1、正三倍 3）。 */
+  etfLeverage?: number;
+  /** ETF 追蹤的基準指數代號（固定 MKTIDX）。 */
+  etfBenchmarkSymbol?: string;
 }
 
 export interface NewsSentimentState {

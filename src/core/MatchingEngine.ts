@@ -237,6 +237,20 @@ export class MatchingEngine {
     };
   }
 
+  /** 新局開場價隨機化：把參考價、最新價、漲跌停一起重設（讀檔不呼叫）。 */
+  resetOpeningQuote(price: number): void {
+    const safe = TickSystem.snapPrice(Math.max(1, price), this.isFutures);
+    this.refPrice = safe;
+    this.lastPrice = safe;
+    this.limitUp = TickSystem.calcLimitUp(safe, this.isFutures);
+    this.limitDown = TickSystem.calcLimitDown(safe, this.isFutures);
+    this.bids = [];
+    this.asks = [];
+    this.stopOrders = [];
+    this.trades = [];
+    this.lastSimulatedQuote = null;
+  }
+
   restoreOrders(savedOrders: Order[]): void {
     for (const raw of savedOrders) {
       const o: Order = structuredClone(raw);

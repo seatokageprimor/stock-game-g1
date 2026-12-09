@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { AccountManager } from './AccountManager';
 import { LocalMarketAdapter } from '../core/LocalMarketAdapter';
+import { TickSystem } from '../core/TickSystem';
 import { MarketMakerBot } from '../ai/MarketMakerBot';
 import { SaveManager } from '../storage/SaveManager';
 import {
@@ -142,13 +143,18 @@ describe('AccountManager & LocalMarketAdapter', () => {
       })
     ).rejects.toThrow();
 
+    // 新局開場價隨機化後，1003 的參考價每局不同，價位一律由參考價推算。
+    const p1003 = market.getRefPrice('1003');
+    const up1003 = TickSystem.stepUp(p1003);
+    const down1003 = TickSystem.stepDown(p1003);
+
     await expect(
       market.placeOrder({
         accountId: playerId,
         symbol: '1003',
         side: 'BUY',
         type: 'STOP',
-        price: 25,
+        price: p1003,
         quantity: 1,
       })
     ).rejects.toThrow();
@@ -158,7 +164,7 @@ describe('AccountManager & LocalMarketAdapter', () => {
       symbol: '1003',
       side: 'SELL',
       type: 'LIMIT',
-      price: 25,
+      price: p1003,
       quantity: 8,
     });
     await market.placeOrder({
@@ -166,7 +172,7 @@ describe('AccountManager & LocalMarketAdapter', () => {
       symbol: '1003',
       side: 'BUY',
       type: 'LIMIT',
-      price: 25,
+      price: p1003,
       quantity: 8,
     });
 
@@ -175,11 +181,11 @@ describe('AccountManager & LocalMarketAdapter', () => {
 
     const idxPts = market.getIntradayPoints(INDEX_SYMBOL);
     expect(idxPts.length).toBeGreaterThan(0);
-    expect(idxPts[0].volume).toBeCloseTo(0.002, 5);
+    expect(idxPts[0].volume).toBeCloseTo((p1003 * 8) / 100_000, 5);
 
     const shipPts = market.getIntradayPoints('IDX_SHIP');
     expect(shipPts.length).toBeGreaterThan(0);
-    expect(shipPts[0].volume).toBeCloseTo(0.002, 5);
+    expect(shipPts[0].volume).toBeCloseTo((p1003 * 8) / 100_000, 5);
 
     const flows = market.getDailyInstitutionalFlow('IDX_SHIP');
     expect(flows).toHaveLength(6);
@@ -192,23 +198,25 @@ describe('AccountManager & LocalMarketAdapter', () => {
       symbol: '1003',
       side: 'BUY',
       type: 'STOP',
-      price: 25.5,
+      price: up1003,
       quantity: 20,
     });
+    // 掛一張吃掉大部分購買力的大買單，讓觸價單觸發後被二次風控擋掉（張數依價位換算）。
+    const bigBidQty = Math.max(10, Math.floor(1_500_000 / (down1003 * 1000)));
     await market.placeOrder({
       accountId: playerId,
       symbol: '1003',
       side: 'BUY',
       type: 'LIMIT',
-      price: 24,
-      quantity: 74,
+      price: down1003,
+      quantity: bigBidQty,
     });
     await market.placeOrder({
       accountId: dealerId,
       symbol: '1003',
       side: 'SELL',
       type: 'LIMIT',
-      price: 25.5,
+      price: up1003,
       quantity: 1,
     });
     await market.placeOrder({
@@ -216,7 +224,7 @@ describe('AccountManager & LocalMarketAdapter', () => {
       symbol: '1003',
       side: 'BUY',
       type: 'LIMIT',
-      price: 25.5,
+      price: up1003,
       quantity: 1,
     });
 
@@ -253,7 +261,10 @@ describe('AccountManager & LocalMarketAdapter', () => {
     const val1001 = market.getStockValuation('1001')!;
     expect(val1001.fundamental.sector).toBe('SEMI');
     expect(val1001.fundamental.model).toBe('PE');
-    expect(val1001.effectiveFairValue).toBe(245);
+    // 新局開場價隨機化（12-09）：公平價值基準就是抽到的開局價，但仍在原 PE 區間內。
+    expect(val1001.effectiveFairValue).toBe(market.getRefPrice('1001'));
+    expect(val1001.effectiveFairValue).toBeGreaterThanOrEqual(198);
+    expect(val1001.effectiveFairValue).toBeLessThanOrEqual(306);
     expect(val1001.fairValueLow).toBe(198);
     expect(val1001.fairValueHigh).toBe(306);
     expect(val1001.fundamental.totalCapitalLots).toBe(2_590_000);
@@ -262,11 +273,11 @@ describe('AccountManager & LocalMarketAdapter', () => {
     const val1002 = market.getStockValuation('1002')!;
     expect(val1002.fundamental.sector).toBe('FINANCE');
     expect(val1002.fundamental.model).toBe('PB');
-    expect(val1002.effectiveFairValue).toBe(73.1);
+    expect(val1002.effectiveFairValue).toBe(market.getRefPrice('1002'));
 
     const val1005 = market.getStockValuation('1005')!;
     expect(val1005.fundamental.sector).toBe('PHARMA');
-    expect(val1005.effectiveFairValue).toBe(437);
+    expect(val1005.effectiveFairValue).toBe(market.getRefPrice('1005'));
 
     expect(market.getStockValuation('1003')!.fundamental.liquidityScore).toBeGreaterThan(2.0);
     expect(val1005.fundamental.liquidityScore).toBeLessThan(0.3);

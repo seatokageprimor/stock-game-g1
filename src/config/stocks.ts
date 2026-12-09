@@ -18,6 +18,12 @@ export interface StockConfig {
   fairMultiple: number;     // 基準中樞倍數
   maxMultiple: number;      // 市場本益比／淨值比區間上緣
   epsGrowthRate: number;
+  /** 大盤 ETF：true 時不計入市值加權指數，且只有散戶與自營商能買進。 */
+  isEtf?: boolean;
+  /** ETF 槓桿倍數（原型 1、正三倍 3）。 */
+  etfLeverage?: number;
+  /** ETF 追蹤的基準指數代號（固定 MKTIDX）。 */
+  etfBenchmarkSymbol?: string;
 }
 
 export const INDEX_SYMBOL = 'MKTIDX';
@@ -385,5 +391,53 @@ export const DEFAULT_STOCKS: StockConfig[] = [
     fairMultiple: 21.9,
     maxMultiple: 29.0,
     epsGrowthRate: 0.0026,
+  },
+  // 老大 12-09 定：新增兩檔大盤 ETF（原型 1 倍／正三倍 3 倍）。
+  // 不走個股估值邏輯：價格由自營商造市錨定「昨收 × (1 + 指數漲跌幅 × 槓桿)」，
+  // 且不計入市值加權指數（避免 ETF 市值重複計入大盤）。
+  // 股本張數刻意做小，只是讓流動性深度與庫存上限有依據。
+  {
+    symbol: '0050',
+    name: '台灣大盤原型ETF',
+    sector: 'FINANCE',
+    refPrice: 100,
+    totalCapitalLots: 40_000,
+    floatLots: 40_000,
+    beta: 1.0,
+    baseOrderSize: 40,
+    maxInventory: 4_000,
+    instMaxLots: 5_000,
+    valuationModel: 'PE',
+    eps: 10.0,
+    bvps: 100.0,
+    minMultiple: 9.0,
+    fairMultiple: 10.0,
+    maxMultiple: 11.0,
+    epsGrowthRate: 0,
+    isEtf: true,
+    etfLeverage: 1,
+    etfBenchmarkSymbol: INDEX_SYMBOL,
+  },
+  {
+    symbol: '00631L',
+    name: '台灣大盤正三倍ETF',
+    sector: 'FINANCE',
+    refPrice: 50,
+    totalCapitalLots: 30_000,
+    floatLots: 30_000,
+    beta: 1.0,
+    baseOrderSize: 25,
+    maxInventory: 2_000,
+    instMaxLots: 4_000,
+    valuationModel: 'PE',
+    eps: 5.0,
+    bvps: 50.0,
+    minMultiple: 9.0,
+    fairMultiple: 10.0,
+    maxMultiple: 11.0,
+    epsGrowthRate: 0,
+    isEtf: true,
+    etfLeverage: 3,
+    etfBenchmarkSymbol: INDEX_SYMBOL,
   },
 ];

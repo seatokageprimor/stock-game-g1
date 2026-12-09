@@ -1007,7 +1007,8 @@ function boot() {
     const futures = instruments.find((i) => i.isFutures);
     const taiex = instruments.find((i) => i.symbol === INDEX_SYMBOL);
     const sectorIndices = instruments.filter((i) => i.isSectorIndex);
-    const stocks = instruments.filter((i) => !i.isIndex && !i.isFutures);
+    const stocks = instruments.filter((i) => !i.isIndex && !i.isFutures && !i.isEtf);
+    const etfs = instruments.filter((i) => i.isEtf);
 
     const futuresOpt = futures
       ? `<optgroup label="指數期貨（一點100元 / 保證金10%）"><option value="${futures.symbol}">${futures.name}</option></optgroup>`
@@ -1028,7 +1029,17 @@ function boot() {
       })
       .join('')}</optgroup>`;
 
-    return `${futuresOpt}${marketOpt}${sectorOpts}${stockOpts}`;
+    const etfOpts =
+      etfs.length > 0
+        ? `<optgroup label="大盤 ETF（原型／槓桿）">${etfs
+            .map((s) => {
+              const lev = s.etfLeverage === 3 ? '正3倍' : '原型';
+              return `<option value="${s.symbol}">[ETF·${lev}] ${s.name}</option>`;
+            })
+            .join('')}</optgroup>`
+        : '';
+
+    return `${futuresOpt}${marketOpt}${sectorOpts}${stockOpts}${etfOpts}`;
   }
 
   function buildFlowSymbolOptions(): string {
@@ -1036,7 +1047,8 @@ function boot() {
     const futures = instruments.filter((i) => i.isFutures);
     const taiex = instruments.find((i) => i.symbol === INDEX_SYMBOL);
     const sectorIndices = instruments.filter((i) => i.isSectorIndex);
-    const stocks = instruments.filter((i) => !i.isIndex && !i.isFutures);
+    const stocks = instruments.filter((i) => !i.isIndex && !i.isFutures && !i.isEtf);
+    const etfs = instruments.filter((i) => i.isEtf);
 
     const groups: string[] = [];
 
@@ -1068,6 +1080,17 @@ function boot() {
           .map((s) => {
             const tag = s.sector ? `[${SECTOR_SHORT_NAME[s.sector]}] ` : '';
             return `<option value="${s.symbol}">${s.symbol} ${tag}${s.name}</option>`;
+          })
+          .join('')}</optgroup>`
+      );
+    }
+
+    if (etfs.length > 0) {
+      groups.push(
+        `<optgroup label="指數 ETF">${etfs
+          .map((s) => {
+            const lev = s.etfLeverage === 3 ? '正3倍' : '原型';
+            return `<option value="${s.symbol}">${s.symbol} [${lev}] ${s.name}</option>`;
           })
           .join('')}</optgroup>`
       );
@@ -1484,6 +1507,7 @@ function boot() {
       ? '<span style="color:#ff4d4f;font-weight:bold;">今日 13:30 結算</span>'
       : `距結算還有 <b>${settleInfo.daysUntilSettlement}</b> 天（每10日結算）`;
 
+    const etfInfo = market.getEtfInfo(currentSymbol);
     const valuation = market.getStockValuation(currentSymbol);
     const valBadgeHtml = isFutures
       ? (() => {
@@ -1492,7 +1516,16 @@ function boot() {
           const basisCol = basis > 0 ? '#ff4d4f' : basis < 0 ? '#18c964' : '#9aa5be';
           return ` ｜ <span style="color:#f59f00;">[每點100元｜保證金10%｜剩餘<30%斷頭]</span> ｜ 基差:<span style="color:${basisCol};font-weight:bold;">${basisSign}${basis.toFixed(2)}點</span> ｜ ${settleTag}`;
         })()
-      : valuation
+      : etfInfo
+        ? (() => {
+            const levLabel = etfInfo.leverage === 3 ? '正3倍' : '原型';
+            const premPct =
+              etfInfo.anchor > 0 ? ((ob.lastPrice - etfInfo.anchor) / etfInfo.anchor) * 100 : 0;
+            const premCol = premPct > 0.05 ? '#ff4d4f' : premPct < -0.05 ? '#18c964' : '#9aa5be';
+            const premSign = premPct > 0 ? '+' : '';
+            return ` ｜ <span style="color:#f59f00;">[ETF·${levLabel}｜追蹤綜合指數]</span> ｜ <span style="color:#94a3b8;">理論淨值:${etfInfo.anchor.toFixed(2)} ｜ 溢價 <span style="color:${premCol};">${premSign}${premPct.toFixed(2)}%</span> ｜ 散戶與自營商可交易</span>`;
+          })()
+        : valuation
         ? (() => {
             const f = valuation.fundamental;
             const capTier = market.getStockCapTier(currentSymbol);
@@ -1519,7 +1552,7 @@ function boot() {
     const posText = isIndex
       ? isSectorIdx
         ? `板塊指數看盤模式（成分股 ${market.getSectorComponents(currentSymbol).length} 檔加權計算｜成交量單位：億元）`
-        : `大盤指數看盤模式（六大板塊 ${market.getRegisteredSymbols().filter((s) => !s.isFutures).length} 檔成分股加權計算｜成交量單位：億元）`
+        : `大盤指數看盤模式（六大板塊 ${market.getRegisteredSymbols().filter((s) => !s.isFutures && !s.isEtf).length} 檔成分股加權計算｜成交量單位：億元）`
       : isFutures
         ? pos
           ? (() => {
@@ -1599,7 +1632,7 @@ function boot() {
 
       const compStocks = isSectorIdx
         ? market.getSectorComponents(currentSymbol)
-        : market.getRegisteredSymbols().filter((s) => !s.isFutures);
+        : market.getRegisteredSymbols().filter((s) => !s.isFutures && !s.isEtf);
       const half = Math.ceil(compStocks.length / 2);
       const renderCompRow = (s: { symbol: string; name: string }) => {
         const sob = market.getOrderBook(s.symbol);
