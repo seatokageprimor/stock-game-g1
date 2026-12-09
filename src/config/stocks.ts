@@ -46,19 +46,19 @@ export const DEFAULT_STOCKS: StockConfig[] = [
     symbol: '1001',
     name: '晶圓加工製造',
     sector: 'SEMI',
-    refPrice: 680,
-    // 老大 12-09 定：1001 占大盤約 25%（原本 48%）。股本與流通張數一起下修，
-    // 維持 LARGE（總張數 1,000,000 剛好過門檻），價格不動。
-    totalCapitalLots: 1_000_000,
-    floatLots: 810_000,
+    // 老大 12-09 定：1001 占大盤約 25%。不動股本與流通張數，改價格與 EPS：
+    // 245 元 × 2,590,000 張 ≈ 25%；EPS 12 × fairMultiple 20.4 ≈ 245，維持本益比。
+    refPrice: 245,
+    totalCapitalLots: 2_590_000,
+    floatLots: 2_100_000,
     beta: 1.25,
     baseOrderSize: 550,
     maxInventory: 60_000,
     instMaxLots: 250_000,
     valuationModel: 'PE',
-    eps: 34.0,
-    bvps: 145.0,
-    minMultiple: 16.5, // PE 16.5x ~ 25.5x（約 561 ~ 867 元波段區間）
+    eps: 12.0,
+    bvps: 52.0,
+    minMultiple: 16.5, // PE 16.5x ~ 25.5x（約 198 ~ 306 元波段區間）
     fairMultiple: 20.4,
     maxMultiple: 25.5,
     epsGrowthRate: 0.0025,
