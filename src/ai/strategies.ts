@@ -227,12 +227,12 @@ export async function executeActiveEtfFundStrategy(
   const tradingDay = clock.tradingDay;
   const dayProgress = Math.max(0, Math.min(1, clock.dayElapsedRealSec / 780));
 
-  let targetMaxCashRatio = 0.095;
-  if (tradingDay <= 5) {
-    const buildProgress = Math.min(1, ((tradingDay - 1) + dayProgress) / 5);
-    const startCashRatio = 0.68;
-    targetMaxCashRatio = startCashRatio - (startCashRatio - 0.085) * buildProgress;
-  }
+  // 12-09 老大定：主動型 ETF 保留 20% 現金，每天最多再投入 10% 淨值。
+  // 例如 Day 1 最多投入 10~20%、Day 2 最多 20~30%，第 8 天之後固定最多 80%、現金 20%。
+  const targetMaxCashRatio = 0.20;
+  const dailyInvestedCap = Math.min(0.8, 0.1 * (tradingDay + dayProgress));
+  const investedRatio = 1 - cashRatio;
+  const canBuyMore = cashRatio > targetMaxCashRatio && investedRatio < dailyInvestedCap;
 
   const pos = acc.positions[symbol];
   const inv = pos?.quantity ?? 0;
@@ -245,7 +245,7 @@ export async function executeActiveEtfFundStrategy(
   const tickBudget = calcTickVolumeBudget(symbol, floatLots, false, newsBias, changePct, sentiment.fearIndex);
   const sliceQty = Math.max(12, Math.round(28 * Math.max(0.5, liqScale) * capWeight));
 
-  const needDeployCash = cashRatio > targetMaxCashRatio;
+  const needDeployCash = canBuyMore;
   if (needDeployCash && inv < maxLongLots && ob.lastPrice < ob.limitUp * 0.992) {
     const cashExcessRatio = Math.max(0.01, cashRatio - targetMaxCashRatio);
     const urgency = Math.min(2.2, 1 + cashExcessRatio * 4.5);
@@ -295,7 +295,7 @@ export async function executeActiveEtfFundStrategy(
       }
       askP = TickSystem.stepUp(askP, false);
     }
-  } else if (isAttractive && cashRatio > 0.04 && inv < maxLongLots) {
+  } else if (isAttractive && canBuyMore && inv < maxLongLots) {
     const addQty = Math.min(499, Math.max(3, Math.round(tickBudget * 1.2 * weightScale)));
     if (rng.next() < 0.18 && ob.asks[0] && ob.asks[0].price < ob.limitUp) {
       await ctx.safeTakeOrder(
@@ -315,7 +315,7 @@ export async function executeActiveEtfFundStrategy(
     const baseQ = Math.max(3, Math.round(tickBudget * 0.8 * weightScale));
     const bidP = TickSystem.stepDown(ob.lastPrice, false);
     const askP = TickSystem.stepUp(ob.lastPrice, false);
-    if (cashRatio > 0.05 && inv < maxLongLots && TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, false)) {
+    if (canBuyMore && inv < maxLongLots && TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, false)) {
       await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidP, baseQ, true, sliceQty, bot.traderTier);
     }
     if (inv > 0 && TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, false)) {
