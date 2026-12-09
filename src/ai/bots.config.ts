@@ -390,9 +390,9 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'WHALE',
     traderTier: 'INSTITUTIONAL',
     strategy: 'MOMENTUM_WHALE',
-    initialCash: 2_500_000_000,
+    initialCash: 100_000_000,
     leverage: 5,
-    creditLimit: 4_000_000_000,
+    creditLimit: 500_000_000,
     aggression: 1.35,
     holdingWeight: 0.04875,
     sectorBias: {
@@ -410,9 +410,9 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'WHALE',
     traderTier: 'INSTITUTIONAL',
     strategy: 'MOMENTUM_WHALE',
-    initialCash: 2_500_000_000,
+    initialCash: 100_000_000,
     leverage: 5,
-    creditLimit: 4_000_000_000,
+    creditLimit: 500_000_000,
     aggression: 1.3,
     holdingWeight: 0.04125,
     sectorBias: {

@@ -165,7 +165,7 @@ function getCapTierParticipation(
     if (botId === 'overnight_whale_1' || botId === 'overnight_whale_2') {
       return capTier === 'LARGE' ? 0.45 : capTier === 'MID' ? 1.45 : 1.75;
     }
-    return capTier === 'LARGE' ? 0.15 : capTier === 'MID' ? 1.25 : 1.65;
+    return capTier === 'LARGE' ? 0.15 : capTier === 'MID' ? 0.9 : 0.9;
   }
 
   return 1.0;
@@ -1068,9 +1068,11 @@ export function getMomentumWhaleMaxLots(
   const capWeight = getCapTierParticipation(capTier, bot.group, bot.id, isFutures);
   const sectorMult = getSectorMultiplier(market, symbol, bot);
   const scale = bot.aggression * sectorMult * capWeight;
+  const floatRatio = bot.group === 'WHALE' ? 0.07 : 0.12;
+  const maxCap = bot.group === 'FOREIGN' ? 120_000 : 45_000;
   return isFutures
     ? Math.max(250, Math.round(1_200 * scale))
-    : Math.max(200, Math.min(45_000, Math.round(floatLots * 0.12 * scale)));
+    : Math.max(200, Math.min(maxCap, Math.round(floatLots * floatRatio * scale)));
 }
 
 export async function executeMomentumWhaleStrategy(
@@ -1186,6 +1188,12 @@ export async function executeMomentumWhaleStrategy(
   const whaleSizeNerf = !isFutures && bot.group === 'WHALE' ? 0.88 : 1.0;
   const whaleTakeNerf = !isFutures && bot.group === 'WHALE' ? 0.9 : 1.0;
   const maxWhalePos = getMomentumWhaleMaxLots(market, bot, symbol, floatLots);
+  // 12-09 老大定：主力大戶現金大砍，買進不得超過 freeCash 的 8 成；
+  // 用完就只能先賣股換現金，不再靠持股撐大的買進額度硬拉。
+  const whaleCashRoom =
+    !isFutures && bot.group === 'WHALE'
+      ? Math.max(0, Math.floor((acc.freeCash * 0.8) / Math.max(1, ob.lastPrice * 1000)))
+      : Number.MAX_SAFE_INTEGER;
 
   const isLowBuyingPower = acc.buyingPower < 80_000_000;
   const isAtPositionCap = Math.abs(qty) >= maxWhalePos;
@@ -1201,7 +1209,7 @@ export async function executeMomentumWhaleStrategy(
     : bot.id === 'event_arb_hf'
       ? 0.042
       : isForeignHf
-        ? 0.065
+        ? 0.12
         : capTier === 'LARGE'
           ? 0.048
           : Math.max(0.065, 0.11 / Math.sqrt(Math.max(0.5, bot.aggression)));
@@ -1220,10 +1228,13 @@ export async function executeMomentumWhaleStrategy(
     const side: 'BUY' | 'SELL' = newsState.sentimentScore > 0 ? 'BUY' : 'SELL';
     const room = side === 'BUY' ? maxWhalePos - qty : maxWhalePos + qty;
     if (room > 0) {
-      const extraQty = Math.min(room, Math.max(1, Math.round(tickBudget * 1.5 * scale * whaleSizeNerf)));
-      ctx.recordDiag(symbol, bot.id, 'NEWS_DAY_SWEEP');
-      for (let i = 0; i < 2; i++) {
-        await ctx.safeTakeOrder(bot.id, symbol, side, ob.lastPrice, extraQty, bot.traderTier);
+      const rawExtraQty = Math.min(room, Math.max(1, Math.round(tickBudget * 1.5 * scale * whaleSizeNerf)));
+      const extraQty = side === 'BUY' ? Math.min(rawExtraQty, whaleCashRoom) : rawExtraQty;
+      if (extraQty > 0) {
+        ctx.recordDiag(symbol, bot.id, 'NEWS_DAY_SWEEP');
+        for (let i = 0; i < 2; i++) {
+          await ctx.safeTakeOrder(bot.id, symbol, side, ob.lastPrice, extraQty, bot.traderTier);
+        }
       }
     }
   }
@@ -1317,20 +1328,25 @@ export async function executeMomentumWhaleStrategy(
     const accTakeProb = (isForeignHf ? (hasNewsCatalyst ? 0.18 : 0.10) : 0.08) * whaleTakeNerf;
     if (rng.next() >= accTakeProb) {
       const p = isBuy ? bidAnchor : askAnchor;
-      if (TickSystem.isValidPrice(p, ob.limitUp, ob.limitDown, isFutures) && Math.abs(qty) < maxWhalePos) {
-        await ctx.placeSplitBookOrders(bot.id, symbol, isBuy ? 'BUY' : 'SELL', p, whaleWallQty, false, whaleWallQty, bot.traderTier);
+      const wallQty = isBuy ? Math.min(whaleWallQty, whaleCashRoom) : whaleWallQty;
+      if (wallQty > 0 && TickSystem.isValidPrice(p, ob.limitUp, ob.limitDown, isFutures) && Math.abs(qty) < maxWhalePos) {
+        await ctx.placeSplitBookOrders(bot.id, symbol, isBuy ? 'BUY' : 'SELL', p, wallQty, false, whaleWallQty, bot.traderTier);
       }
     } else {
       const bestOpp = isBuy ? ob.asks[0] : ob.bids[0];
       if (bestOpp) {
-        await ctx.safeTakeOrder(
-          bot.id,
-          symbol,
-          isBuy ? 'BUY' : 'SELL',
-          bestOpp.price,
-          Math.min(bestOpp.visibleQuantity, Math.max(1, Math.round(whaleCannonQty * 0.65))),
-          bot.traderTier
-        );
+        const rawTakeQty = Math.min(bestOpp.visibleQuantity, Math.max(1, Math.round(whaleCannonQty * 0.65)));
+        const takeQty = isBuy ? Math.min(rawTakeQty, whaleCashRoom) : rawTakeQty;
+        if (takeQty > 0) {
+          await ctx.safeTakeOrder(
+            bot.id,
+            symbol,
+            isBuy ? 'BUY' : 'SELL',
+            bestOpp.price,
+            takeQty,
+            bot.traderTier
+          );
+        }
       }
     }
   } else if (w.phase === 'PUMP' && qty < maxWhalePos) {
@@ -1351,14 +1367,22 @@ export async function executeMomentumWhaleStrategy(
     if (rng.next() < activeTakeProb) {
       const bestAsk = ob.asks[0];
       if (bestAsk) {
-        const execQty = Math.min(bestAsk.visibleQuantity, whaleCannonQty);
-        await ctx.safeTakeOrder(bot.id, symbol, 'BUY', bestAsk.price, execQty, bot.traderTier);
+        const execQty = Math.min(bestAsk.visibleQuantity, whaleCannonQty, whaleCashRoom);
+        if (execQty > 0) {
+          await ctx.safeTakeOrder(bot.id, symbol, 'BUY', bestAsk.price, execQty, bot.traderTier);
+        }
       } else if (!isFutures && ob.lastPrice >= ob.limitUp) {
         // 漲停鎖死沒賣單：想買就直接送市價，排在漲停價（不是被動掛單）。
-        await ctx.safeTakeOrder(bot.id, symbol, 'BUY', ob.lastPrice, whaleCannonQty, bot.traderTier);
+        const limitUpQty = Math.min(whaleCannonQty, whaleCashRoom);
+        if (limitUpQty > 0) {
+          await ctx.safeTakeOrder(bot.id, symbol, 'BUY', ob.lastPrice, limitUpQty, bot.traderTier);
+        }
       }
     } else if (TickSystem.isValidPrice(bidAnchor, ob.limitUp, ob.limitDown, isFutures)) {
-      await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidAnchor, Math.round(whaleWallQty * 1.25), false, whaleWallQty, bot.traderTier);
+      const wallQty = Math.min(Math.round(whaleWallQty * 1.25), whaleCashRoom);
+      if (wallQty > 0) {
+        await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidAnchor, wallQty, false, whaleWallQty, bot.traderTier);
+      }
     }
   } else if (w.phase === 'DUMP' && qty > -maxWhalePos) {
     const activeTakeProb =

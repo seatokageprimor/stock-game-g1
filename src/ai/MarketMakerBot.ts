@@ -184,7 +184,7 @@ export class MarketMakerBot {
         initPhase = 'PUMP';
         initBias = 0.85;
       } else if (bot.id === 'event_arb_hf') {
-        initPhase = rng.next() < 0.5 ? 'PUMP' : 'DUMP';
+        initPhase = rng.next() < 0.75 ? 'ACCUMULATE' : 'PUMP';
         initBias = (rng.next() - 0.45) * 1.1;
       } else {
         initPhase = rng.next() < 0.65 ? 'ACCUMULATE' : 'PUMP';
