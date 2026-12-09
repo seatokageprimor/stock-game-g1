@@ -56,6 +56,8 @@ export class MarketMakerBot {
 
   diagnosticsEnabled = false;
   private diagCounts = new Map<string, number>();
+  /** 金融海嘯每天只擲一次骰子（0.5%）。 */
+  private crisisRolledDay = 0;
 
   constructor(market: LocalMarketAdapter) {
     this.market = market;
@@ -354,6 +356,16 @@ export class MarketMakerBot {
   async tick(): Promise<void> {
     const session = this.market.getGameClock().session;
     if (session === 'CLOSED') return;
+
+    // 老大 12-09 定：金融海嘯從只有 console 指令，改成每天 0.5% 隨機觸發。
+    const tradingDay = this.market.getGameClock().tradingDay;
+    if (this.crisisRolledDay !== tradingDay) {
+      this.crisisRolledDay = tradingDay;
+      if (tradingDay > 1 && this.market.rng.next() < 0.005) {
+        this.market.triggerFinancialCrisis();
+        this.panicWhales();
+      }
+    }
 
     this.tickLevelAllocated.clear();
     const bots = this.market.getBotProfiles();

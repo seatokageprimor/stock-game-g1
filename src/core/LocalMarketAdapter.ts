@@ -167,10 +167,11 @@ export class LocalMarketAdapter implements IMarketAdapter {
   private indexRefPoints = INDEX_BASE_POINTS;
   private indexLastPoints = INDEX_BASE_POINTS;
 
-  // 國安基金護盤判定：綜合指數自波段高點回落 ≥20% 且連續 3 個交易日
+  // 國安基金護盤判定：綜合指數自 15 個交易日內的峰值回落 ≥20% 就啟動一次。
   private indexPeakPoints = INDEX_BASE_POINTS;
   private indexDeepDrawdownDays = 0;
   private nationalFundArmed = true;
+  private indexCloseHistory: Array<{ day: number; points: number }> = [];
 
   static readonly PRE_OPEN_REAL_SEC = 60;
   static readonly TRADING_REAL_SEC = 600;
@@ -1159,26 +1160,31 @@ export class LocalMarketAdapter implements IMarketAdapter {
   }
 
   /**
-   * 國安基金護盤（老大 12-09 定）：綜合指數自波段高點回落 ≥20%，
-   * 且連續 3 個交易日都在 -20% 以下，就出現一次「國安基金進場」全市場利多。
+   * 國安基金護盤（老大 12-09 二次定）：看最近 15 個交易日的峰值，回落 ≥20% 就啟動一次。
+   * 舊版看開局以來的歷史高點、還要連 3 天都在 -20% 以下，金融海嘯跌十幾 % 就反彈，
+   * 永遠等不到第 3 天，所以乾脆改成「15 天內峰值 -20%」立即觸發。
    * 回落收斂到 10% 以內才會重新武裝，同一波崩跌只救一次。
    */
   private checkNationalFundStabilization(newDay: number): string | null {
-    if (newDay <= 1) return null;
     const current = this.calcCurrentIndexPoints();
-    if (current > this.indexPeakPoints) this.indexPeakPoints = current;
-    const drawdown =
-      this.indexPeakPoints > 0 ? (this.indexPeakPoints - current) / this.indexPeakPoints : 0;
+    const last = this.indexCloseHistory[this.indexCloseHistory.length - 1];
+    if (!last || last.day !== newDay) {
+      this.indexCloseHistory.push({ day: newDay, points: current });
+      while (this.indexCloseHistory.length > 15) this.indexCloseHistory.shift();
+    }
+    const peak = Math.max(...this.indexCloseHistory.map((c) => c.points));
+    this.indexPeakPoints = peak;
+    const drawdown = peak > 0 ? (peak - current) / peak : 0;
 
     if (drawdown >= 0.2) this.indexDeepDrawdownDays += 1;
     else this.indexDeepDrawdownDays = 0;
     if (drawdown < 0.1) this.nationalFundArmed = true;
 
-    if (!this.nationalFundArmed || this.indexDeepDrawdownDays < 3) return null;
+    if (newDay <= 1 || !this.nationalFundArmed || drawdown < 0.2) return null;
     this.nationalFundArmed = false;
 
     const pct = (drawdown * 100).toFixed(1);
-    const headline = `【國安基金】台股自波段高點回落 ${pct}%、連續 3 個交易日未止穩，國安基金宣布啟動護盤、授權 5,000 億元進場穩定市場`;
+    const headline = `【國安基金】台股自 15 日內高點回落 ${pct}%，國安基金宣布啟動護盤、授權 5,000 億元進場穩定市場`;
     this.applyMarketWideNews({
       headline,
       sentimentScore: 0.9,
@@ -1338,7 +1344,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     if (this.flashRolledDay !== tradingDay) {
       this.flashRolledDay = tradingDay;
       this.flashTriggerMinute =
-        this.rng.next() < 0.08 ? 10 + Math.floor(this.rng.next() * 210) : -1;
+        this.rng.next() < 0.13 ? 10 + Math.floor(this.rng.next() * 210) : -1;
     }
 
     if (this.flashTriggerMinute >= 0 && intradayMinute >= this.flashTriggerMinute) {
@@ -1360,7 +1366,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     if (this.sectorRolledDay !== tradingDay) {
       this.sectorRolledDay = tradingDay;
       this.sectorTriggerMinute =
-        this.rng.next() < 0.22 ? 15 + Math.floor(this.rng.next() * 200) : -1;
+        this.rng.next() < 0.08 ? 15 + Math.floor(this.rng.next() * 200) : -1;
     }
 
     if (this.sectorTriggerMinute >= 0 && intradayMinute >= this.sectorTriggerMinute) {
@@ -2305,6 +2311,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       peak: number;
       deepDays: number;
       armed: boolean;
+      history?: Array<{ day: number; points: number }>;
     };
     indexData: {
       refPoints: number;
@@ -2420,6 +2427,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
         peak: this.indexPeakPoints,
         deepDays: this.indexDeepDrawdownDays,
         armed: this.nationalFundArmed,
+        history: this.indexCloseHistory,
       },
       sectorIndexData,
       symbols: symbolsData,
@@ -2452,6 +2460,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       peak: number;
       deepDays: number;
       armed?: boolean;
+      history?: Array<{ day: number; points: number }>;
     };
     indexData?: {
       refPoints: number;
@@ -2636,15 +2645,24 @@ export class LocalMarketAdapter implements IMarketAdapter {
     }
 
     if (data.nationalFundState) {
-      this.indexPeakPoints = Math.max(
-        data.nationalFundState.peak ?? 0,
-        this.calcCurrentIndexPoints(),
-        INDEX_BASE_POINTS
-      );
+      const savedHistory = (data.nationalFundState.history ?? []).slice(-15);
+      const currentPoints = this.calcCurrentIndexPoints();
+      this.indexCloseHistory =
+        savedHistory.length > 0
+          ? savedHistory
+          : [
+              {
+                day: this.getGameClock().tradingDay,
+                points: Math.max(data.nationalFundState.peak ?? 0, currentPoints, INDEX_BASE_POINTS),
+              },
+            ];
+      this.indexPeakPoints = Math.max(...this.indexCloseHistory.map((c) => c.points));
       this.indexDeepDrawdownDays = Math.max(0, data.nationalFundState.deepDays ?? 0);
       this.nationalFundArmed = data.nationalFundState.armed ?? true;
     } else {
-      this.indexPeakPoints = Math.max(this.indexPeakPoints, this.calcCurrentIndexPoints());
+      const currentPoints = this.calcCurrentIndexPoints();
+      this.indexCloseHistory = [{ day: this.getGameClock().tradingDay, points: currentPoints }];
+      this.indexPeakPoints = Math.max(this.indexPeakPoints, currentPoints);
       this.indexDeepDrawdownDays = 0;
       this.nationalFundArmed = true;
     }
