@@ -237,7 +237,7 @@ describe('AccountManager & LocalMarketAdapter', () => {
     const restored = new LocalMarketAdapter(1_000_000);
     restored.importSnapshotData(snap);
     expect(restored.getStockValuation('1005')?.news.headline).toBe('罕見疾病新藥獲海外藥監局核准擴大適應症上市');
-    expect(restored.getStockValuation('1001')?.fundamental.totalCapitalLots).toBe(2_590_000);
+    expect(restored.getStockValuation('1001')?.fundamental.totalCapitalLots).toBe(1_000_000);
   });
 
   it('股本規模分級（權值／中型／小型）、PE/PB 區間定價、情緒恐慌指數連動與跨日衰減', () => {
@@ -256,8 +256,8 @@ describe('AccountManager & LocalMarketAdapter', () => {
     expect(val1001.effectiveFairValue).toBe(694);
     expect(val1001.fairValueLow).toBe(561);
     expect(val1001.fairValueHigh).toBe(867);
-    expect(val1001.fundamental.totalCapitalLots).toBe(2_590_000);
-    expect(val1001.fundamental.floatLots).toBe(2_100_000);
+    expect(val1001.fundamental.totalCapitalLots).toBe(1_000_000);
+    expect(val1001.fundamental.floatLots).toBe(810_000);
 
     const val1002 = market.getStockValuation('1002')!;
     expect(val1002.fundamental.sector).toBe('FINANCE');
@@ -671,7 +671,7 @@ describe('AccountManager & LocalMarketAdapter', () => {
 
     const foreignA = m.getAccountState('foreign_value_1');
     expect(foreignA.cash).toBe(Math.round(foreignProfile.initialCash * expectedScale));
-    expect(foreignA.positions['1001'].quantity).toBeGreaterThan(300_000);
+    expect(foreignA.positions['1001'].quantity).toBeGreaterThan(200_000);
     expect(foreignA.equity).toBeGreaterThan(foreignA.cash);
 
     m.registerSymbol('1007', '測試新科技', 200, undefined, 300_000);

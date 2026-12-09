@@ -47,8 +47,10 @@ export const DEFAULT_STOCKS: StockConfig[] = [
     name: '晶圓加工製造',
     sector: 'SEMI',
     refPrice: 680,
-    totalCapitalLots: 2_590_000,
-    floatLots: 2_100_000,
+    // 老大 12-09 定：1001 占大盤約 25%（原本 48%）。股本與流通張數一起下修，
+    // 維持 LARGE（總張數 1,000,000 剛好過門檻），價格不動。
+    totalCapitalLots: 1_000_000,
+    floatLots: 810_000,
     beta: 1.25,
     baseOrderSize: 550,
     maxInventory: 60_000,
