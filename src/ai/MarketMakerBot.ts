@@ -65,8 +65,8 @@ export class MarketMakerBot {
       market: this.market,
       rng: this.market.rng,
       trackPassive: (sym, id) => this.trackPassive(sym, id),
-      placeSplitBookOrders: (accId, sym, side, price, qty, isDeep, slice, tier, postOnly) =>
-        this.placeSplitBookOrders(accId, sym, side, price, qty, isDeep, slice, tier, postOnly),
+      placeSplitBookOrders: (accId, sym, side, price, qty, isDeep, slice, tier, postOnly, bypassLevelGate) =>
+        this.placeSplitBookOrders(accId, sym, side, price, qty, isDeep, slice, tier, postOnly, bypassLevelGate),
       safeTakeOrder: (accId, sym, side, price, qty, tier) =>
         this.safeTakeOrder(accId, sym, side, price, qty, tier),
       getWhaleState: (sym, bot) => this.getOrCreateWhaleState(sym, bot),
@@ -790,7 +790,8 @@ export class MarketMakerBot {
     isDeep: boolean,
     icebergSliceBase: number,
     traderTier: TraderTier,
-    isPostOnly = true
+    isPostOnly = true,
+    bypassLevelGate = false
   ): Promise<void> {
     let cappedQty = Math.max(1, Math.round(totalQty));
 
@@ -805,9 +806,6 @@ export class MarketMakerBot {
 
     if (!this.market.isFuturesSymbol(symbol) && isPostOnly) {
       const ob = this.market.getOrderBook(symbol);
-      const capTier = this.market.getStockCapTier(symbol);
-      const tickSize = TickSystem.getTickSize(ob.lastPrice, false);
-      const isLevel1 = Math.abs(price - ob.lastPrice) <= tickSize * 1.1;
 
       if (side === 'BUY' && price >= ob.lastPrice) {
         this.recordDiag(symbol, accountId, 'SKIP_LEVEL_GATE');
@@ -818,24 +816,29 @@ export class MarketMakerBot {
         return;
       }
 
-      const health = this.syncLevelHealth(symbol, ob.lastPrice);
-      const maxLevelTotal = isLevel1
-        ? Math.max(1, side === 'SELL' ? health.askRemaining : health.bidRemaining)
-        : capTier === 'LARGE'
-          ? 900
-          : capTier === 'MID'
-            ? 220
-            : 75;
+      if (!bypassLevelGate) {
+        const capTier = this.market.getStockCapTier(symbol);
+        const tickSize = TickSystem.getTickSize(ob.lastPrice, false);
+        const isLevel1 = Math.abs(price - ob.lastPrice) <= tickSize * 1.1;
+        const health = this.syncLevelHealth(symbol, ob.lastPrice);
+        const maxLevelTotal = isLevel1
+          ? Math.max(1, side === 'SELL' ? health.askRemaining : health.bidRemaining)
+          : capTier === 'LARGE'
+            ? 900
+            : capTier === 'MID'
+              ? 220
+              : 75;
 
-      const key = `${symbol}:${side}:${price}`;
-      const alreadyAllocated = this.tickLevelAllocated.get(key) ?? 0;
-      if (alreadyAllocated >= maxLevelTotal) {
-        this.recordDiag(symbol, accountId, 'SKIP_LEVEL_GATE');
-        return;
+        const key = `${symbol}:${side}:${price}`;
+        const alreadyAllocated = this.tickLevelAllocated.get(key) ?? 0;
+        if (alreadyAllocated >= maxLevelTotal) {
+          this.recordDiag(symbol, accountId, 'SKIP_LEVEL_GATE');
+          return;
+        }
+
+        cappedQty = Math.min(cappedQty, maxLevelTotal - alreadyAllocated);
+        this.tickLevelAllocated.set(key, alreadyAllocated + cappedQty);
       }
-
-      cappedQty = Math.min(cappedQty, maxLevelTotal - alreadyAllocated);
-      this.tickLevelAllocated.set(key, alreadyAllocated + cappedQty);
       this.recordPassiveContribution(symbol, accountId, side, cappedQty);
     }
 

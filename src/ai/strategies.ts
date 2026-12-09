@@ -55,7 +55,8 @@ export interface StrategyContext {
     isDeep: boolean,
     icebergSliceBase: number,
     traderTier: TraderTier,
-    isPostOnly?: boolean
+    isPostOnly?: boolean,
+    bypassLevelGate?: boolean
   ) => Promise<void>;
   safeTakeOrder: (
     accountId: string,
@@ -1878,7 +1879,7 @@ export async function executeRetailMobStrategy(
   ctx: StrategyContext,
   bot: BotProfile,
   symbol: string,
-  _liqScale: number,
+  liqScale: number,
   floatLots: number
 ): Promise<void> {
   const { market, rng } = ctx;
@@ -1890,34 +1891,37 @@ export async function executeRetailMobStrategy(
   const acc = market.getAccountState(bot.id);
   const inv = acc.positions[symbol]?.quantity ?? 0;
   const maxLong = Math.max(300, Math.round(floatLots * 0.012));
+  const maxShort = Math.max(50, Math.round(maxLong * 0.1));
 
   // 12-09 老大修：散戶大軍同樣依流動性縮放。以前每檔都吃 1~6 張、五檔每層 1~3 張，
   // 小股票一天被這隻吃 2,300 張直接鎖漲停；現在一檔股票只能吃它每 tick 量能的 40%。
   const sentiment = market.getMarketSentiment();
   const tickBudget = calcTickVolumeBudget(symbol, floatLots, false, 0, 0, sentiment.fearIndex);
   const expectedPerTick = Math.max(0.01, tickBudget * 0.4);
-  const bookLot = Math.max(1, Math.round(expectedPerTick / 5));
   const takeQty = Math.max(1, Math.round(expectedPerTick));
   const takeProb = Math.min(0.9, expectedPerTick / takeQty);
-  const drawBookQty = (): number => 1 + Math.floor(rng.next() * bookLot);
   const drawTakeQty = (): number => Math.max(1, Math.round(takeQty * (0.6 + rng.next() * 0.8)));
 
-  // 1) 被動外資式五檔：上下各五層，每層張數照流動性
-  if (rng.next() < 0.85) {
-    let bidP = TickSystem.stepDown(ob.lastPrice, false);
-    let askP = TickSystem.stepUp(ob.lastPrice, false);
-    for (let lvl = 0; lvl < 5; lvl++) {
-      if (inv < maxLong && TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, false)) {
-        const q = drawBookQty();
-        await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidP, q, false, q, bot.traderTier);
-      }
-      if (inv > 0 && TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, false)) {
-        const q = drawBookQty();
-        await ctx.placeSplitBookOrders(bot.id, symbol, 'SELL', askP, q, false, q, bot.traderTier);
-      }
-      bidP = TickSystem.stepDown(bidP, false);
-      askP = TickSystem.stepUp(askP, false);
+  // 1) 被動外資式五檔：每 tick 必掛、依市值分層、冰山單、繞過 tickLevelAllocated 上限
+  const capTier = market.getStockCapTier(symbol);
+  const levels = capTier === 'LARGE' ? 8 : 6;
+  const minBase = capTier === 'LARGE' ? 15 : capTier === 'MID' ? 8 : 3;
+  const baseQty = Math.max(minBase, Math.min(560, Math.round(tickBudget * 4.6)));
+  const sliceQty = Math.max(12, Math.round(35 * Math.max(0.5, liqScale) * (0.85 + rng.next() * 0.35)));
+
+  let bidP = TickSystem.stepDown(ob.lastPrice, false);
+  let askP = TickSystem.stepUp(ob.lastPrice, false);
+  for (let i = 0; i < levels; i++) {
+    const stepFactor = i === 0 ? 1.0 : i <= 3 ? 1.25 : 1.55;
+    const qty = Math.max(2, Math.round(baseQty * stepFactor));
+    if (inv < maxLong && TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, false)) {
+      await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidP, qty, true, sliceQty, bot.traderTier, true, true);
     }
+    if (inv > -maxShort && TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, false)) {
+      await ctx.placeSplitBookOrders(bot.id, symbol, 'SELL', askP, qty, true, sliceQty, bot.traderTier, true, true);
+    }
+    bidP = TickSystem.stepDown(bidP, false);
+    askP = TickSystem.stepUp(askP, false);
   }
 
   // 2) 無腦主動：不管價格，照量能機率隨機挑一邊吃
