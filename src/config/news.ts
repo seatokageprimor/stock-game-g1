@@ -88,6 +88,18 @@ export const SECTOR_NEWS_TEMPLATES: SectorNewsTemplate[] = [
     sentiment: 0.55,
   },
   {
+    sector: 'IC_DESIGN',
+    headline: '【產業快訊】消費性 IC 庫存調整延長，IC 設計廠法說會下修本季營收展望',
+    impactPct: -0.08,
+    sentiment: -0.65,
+  },
+  {
+    sector: 'FINANCE',
+    headline: '【產業快訊】金管會出手打炒房、房貸緊縮，銀行利差與放款成長承壓',
+    impactPct: -0.07,
+    sentiment: -0.6,
+  },
+  {
     sector: 'SHIPPING',
     headline: '【產業快訊】紅海航線繞道加劇、歐美線運價單週暴漲 18%，貨櫃航商迎搶艙潮',
     impactPct: 0.11,
@@ -98,6 +110,12 @@ export const SECTOR_NEWS_TEMPLATES: SectorNewsTemplate[] = [
     headline: '【產業快訊】國際貨櫃運價指數連三週走跌，市場擔憂下半年新船交付潮壓抑運價',
     impactPct: -0.095,
     sentiment: -0.7,
+  },
+  {
+    sector: 'PHARMA',
+    headline: '【產業快訊】健保藥價給付遭砍、學名藥價格戰開打，生技醫療類股承壓',
+    impactPct: -0.085,
+    sentiment: -0.65,
   },
   {
     sector: 'PHARMA',
@@ -125,6 +143,12 @@ export const STOCK_FLASH_TEMPLATES: StockFlashNewsTemplate[] = [
     headline: '【突發快訊】1002 台灣金控宣布提高現金股利配發率，殖利率躍居金控之冠！',
     impactPct: 0.11,
     sentiment: 0.8,
+  },
+  {
+    symbol: '1002',
+    headline: '【突發快訊】1002 台灣金控海外分行踩雷、提列大額呆帳準備，法人下修全年獲利預估',
+    impactPct: -0.09,
+    sentiment: -0.8,
   },
   {
     symbol: '1003',

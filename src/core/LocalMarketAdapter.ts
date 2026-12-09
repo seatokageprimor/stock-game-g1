@@ -166,6 +166,11 @@ export class LocalMarketAdapter implements IMarketAdapter {
   private indexRefPoints = INDEX_BASE_POINTS;
   private indexLastPoints = INDEX_BASE_POINTS;
 
+  // 國安基金護盤判定：綜合指數自波段高點回落 ≥20% 且連續 3 個交易日
+  private indexPeakPoints = INDEX_BASE_POINTS;
+  private indexDeepDrawdownDays = 0;
+  private nationalFundArmed = true;
+
   static readonly PRE_OPEN_REAL_SEC = 60;
   static readonly TRADING_REAL_SEC = 600;
   static readonly PRE_CLOSE_REAL_SEC = 60;
@@ -210,6 +215,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     this.recomputeAllIndexBaseCaps();
     this.indexRefPoints = INDEX_BASE_POINTS;
     this.indexLastPoints = INDEX_BASE_POINTS;
+    this.indexPeakPoints = INDEX_BASE_POINTS;
 
     this.registerFuturesContract();
 
@@ -326,20 +332,24 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
   /** 金融海嘯（console 指令）：估值打折、全市場轉空、恐慌拉滿；主力由 bot 那邊轉 DUMP。 */
   triggerFinancialCrisis(): void {
+    const day = this.getGameClock().tradingDay;
+    const headline = '【金融海嘯】全球金融市場爆發系統性危機，恐慌賣壓全面湧現、估值全面下修';
     for (const ctx of this.symbols.values()) {
       if (ctx.isFutures) continue;
-      ctx.news.valuationMultiplier = Math.max(0.5, Math.round(ctx.news.valuationMultiplier * 85) / 100);
-      ctx.news.momentumBias = -0.9;
+      ctx.news = {
+        ...ctx.news,
+        headline,
+        sentimentScore: -1,
+        valuationMultiplier: Math.max(0.5, Math.round(ctx.news.valuationMultiplier * 85) / 100),
+        momentumBias: -0.9,
+        decayPerDay: 0.3,
+        updatedAtDay: day,
+      };
     }
     this.fearIndex = 92;
     this.ambientFearOffset = -14;
-    this.crisisUntilTradingDay = this.getGameClock().tradingDay + 2;
-    this.pushNewsFeed(
-      'FLASH',
-      '系統性風險',
-      '【快訊】全球金融市場爆發系統性危機，恐慌賣壓全面湧現',
-      -0.95
-    );
+    this.crisisUntilTradingDay = day + 2;
+    this.pushNewsFeed('FLASH', '系統性風險', headline, -0.95);
   }
 
   private updateSentimentOnTick(): void {
@@ -669,6 +679,31 @@ export class LocalMarketAdapter implements IMarketAdapter {
     };
 
     return this.getStockValuation(symbol)!;
+  }
+
+  /**
+   * 全市場消息（例：國安基金護盤）：一次套用到所有現貨。
+   * 恐慌指數只在最後扣一次，避免 18 檔各扣一次把恐慌直接歸零。
+   */
+  private applyMarketWideNews(event: NewsEventInput): void {
+    const day = this.getGameClock().tradingDay;
+    const score = clampVal(event.sentimentScore, -1, 1);
+    const impact = clampVal(event.valuationImpactPct, -0.5, 0.8);
+    const bias = clampVal(event.momentumBias ?? score, -1, 1);
+    for (const ctx of this.symbols.values()) {
+      if (ctx.isFutures) continue;
+      ctx.news = {
+        symbol: ctx.symbol,
+        headline: event.headline,
+        sentimentScore: Math.round(score * 100) / 100,
+        valuationMultiplier: Math.round((1 + impact) * 10000) / 10000,
+        momentumBias: Math.round(bias * 0.7 * 100) / 100,
+        decayPerDay: clampVal(event.decayPerDay ?? 0.35, 0.05, 1),
+        updatedAtDay: day,
+      };
+    }
+    this.shiftFearIndex(-score * 5.0);
+    this.marketRegime = clampVal(this.marketRegime + score * 0.25, -1, 1);
   }
 
   getStockValuation(symbol: string): StockValuationSummary | null {
@@ -1113,8 +1148,43 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return { dayIndex: info.dayIndex, intradayMinute: CandleAggregator.TRADING_MINUTES_PER_DAY };
   }
 
+  /**
+   * 國安基金護盤（老大 12-09 定）：綜合指數自波段高點回落 ≥20%，
+   * 且連續 3 個交易日都在 -20% 以下，就出現一次「國安基金進場」全市場利多。
+   * 回落收斂到 10% 以內才會重新武裝，同一波崩跌只救一次。
+   */
+  private checkNationalFundStabilization(newDay: number): string | null {
+    if (newDay <= 1) return null;
+    const current = this.calcCurrentIndexPoints();
+    if (current > this.indexPeakPoints) this.indexPeakPoints = current;
+    const drawdown =
+      this.indexPeakPoints > 0 ? (this.indexPeakPoints - current) / this.indexPeakPoints : 0;
+
+    if (drawdown >= 0.2) this.indexDeepDrawdownDays += 1;
+    else this.indexDeepDrawdownDays = 0;
+    if (drawdown < 0.1) this.nationalFundArmed = true;
+
+    if (!this.nationalFundArmed || this.indexDeepDrawdownDays < 3) return null;
+    this.nationalFundArmed = false;
+
+    const pct = (drawdown * 100).toFixed(1);
+    const headline = `【國安基金】台股自波段高點回落 ${pct}%、連續 3 個交易日未止穩，國安基金宣布啟動護盤、授權 5,000 億元進場穩定市場`;
+    this.applyMarketWideNews({
+      headline,
+      sentimentScore: 0.9,
+      valuationImpactPct: 0.09,
+      momentumBias: 0.8,
+      decayPerDay: 0.16,
+    });
+    this.pushNewsFeed('MACRO', '國安基金', headline, 0.9, '08:30:00');
+    return headline;
+  }
+
   private triggerScheduledDayEvents(newDay: number): string[] {
     const alerts: string[] = [];
+
+    const nationalFundAlert = this.checkNationalFundStabilization(newDay);
+    if (nationalFundAlert) alerts.push(nationalFundAlert);
 
     if (newDay > 1 && newDay % 15 === 0) {
       let beatCount = 0;
@@ -2221,6 +2291,11 @@ export class LocalMarketAdapter implements IMarketAdapter {
       sectorRolledDay: number;
       sectorTriggerMinute: number;
     };
+    nationalFundState?: {
+      peak: number;
+      deepDays: number;
+      armed: boolean;
+    };
     indexData: {
       refPoints: number;
       lastPoints: number;
@@ -2331,6 +2406,11 @@ export class LocalMarketAdapter implements IMarketAdapter {
         lastPoints: this.indexLastPoints,
         aggregatorData: this.indexAggregator.exportAll(),
       },
+      nationalFundState: {
+        peak: this.indexPeakPoints,
+        deepDays: this.indexDeepDrawdownDays,
+        armed: this.nationalFundArmed,
+      },
       sectorIndexData,
       symbols: symbolsData,
     };
@@ -2357,6 +2437,11 @@ export class LocalMarketAdapter implements IMarketAdapter {
       flashTriggerMinute: number;
       sectorRolledDay: number;
       sectorTriggerMinute: number;
+    };
+    nationalFundState?: {
+      peak: number;
+      deepDays: number;
+      armed?: boolean;
     };
     indexData?: {
       refPoints: number;
@@ -2538,6 +2623,20 @@ export class LocalMarketAdapter implements IMarketAdapter {
     } else {
       this.indexLastPoints = this.calcCurrentIndexPoints();
       this.indexRefPoints = this.indexLastPoints;
+    }
+
+    if (data.nationalFundState) {
+      this.indexPeakPoints = Math.max(
+        data.nationalFundState.peak ?? 0,
+        this.calcCurrentIndexPoints(),
+        INDEX_BASE_POINTS
+      );
+      this.indexDeepDrawdownDays = Math.max(0, data.nationalFundState.deepDays ?? 0);
+      this.nationalFundArmed = data.nationalFundState.armed ?? true;
+    } else {
+      this.indexPeakPoints = Math.max(this.indexPeakPoints, this.calcCurrentIndexPoints());
+      this.indexDeepDrawdownDays = 0;
+      this.nationalFundArmed = true;
     }
 
     for (const [idxSym, secCtx] of this.sectorIndices.entries()) {
