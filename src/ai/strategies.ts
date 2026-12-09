@@ -354,7 +354,12 @@ async function ctaTake(
   }
 }
 
-function getTwapCap(ctx: StrategyContext, symbol: string, side: 'BUY' | 'SELL'): number {
+function getTwapCap(
+  ctx: StrategyContext,
+  symbol: string,
+  side: 'BUY' | 'SELL',
+  allowPause = true
+): number {
   const { market } = ctx;
   if (market.isFuturesSymbol(symbol)) return 1_996; // 期貨先不動
   const floatLots = market.getStockValuation(symbol)?.fundamental.floatLots ?? 200_000;
@@ -365,11 +370,11 @@ function getTwapCap(ctx: StrategyContext, symbol: string, side: 'BUY' | 'SELL'):
   const vwap = pts.length > 0 ? pts[pts.length - 1].vwap : ob.lastPrice;
   const dev = vwap > 0 ? (ob.lastPrice - vwap) / vwap : 0;
   if (side === 'SELL') {
-    if (dev <= -0.05) return 0;
     if (dev <= -0.025) cap = Math.max(1, Math.round(cap / 2));
+    if (allowPause && dev <= -0.05) return 0;
   } else {
-    if (dev >= 0.05) return 0;
     if (dev >= 0.025) cap = Math.max(1, Math.round(cap / 2));
+    if (allowPause && dev >= 0.05) return 0;
   }
   return cap;
 }
@@ -385,7 +390,7 @@ async function hardFlatten(
   qty: number
 ): Promise<void> {
   const closeSide = qty > 0 ? 'SELL' : 'BUY';
-  const cap = getTwapCap(ctx, symbol, closeSide);
+  const cap = getTwapCap(ctx, symbol, closeSide, false);
   if (cap <= 0) return;
   const left = Math.abs(qty);
   const ob = ctx.market.getOrderBook(symbol);
@@ -492,7 +497,7 @@ export async function executeCtaTrendFundStrategy(
         left -= chunk;
       }
     } else {
-      const cap = getTwapCap(ctx, symbol, closeSide);
+      const cap = getTwapCap(ctx, symbol, closeSide, false);
       if (cap <= 0) return;
       const qtyCap = Math.min(Math.abs(qty), cap);
       await ctaTake(ctx, bot, symbol, closeSide, qtyCap);
