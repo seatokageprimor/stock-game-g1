@@ -10,7 +10,8 @@ export type BotStrategyType =
   | 'OVERNIGHT_DAY_TRADER'
   | 'MOMENTUM_WHALE'
   | 'INDEX_PAIR_ARB'
-  | 'RETAIL_SWARM';
+  | 'RETAIL_SWARM'
+  | 'RETAIL_MOB';
 
 export interface BotProfile {
   id: string;
@@ -35,6 +36,8 @@ export interface BotProfile {
   };
   /** 散戶分派（RETAIL_SWARM 專用）：DIP＝抄底派、MOMENTUM＝追高殺低派。 */
   retailStyle?: 'DIP' | 'MOMENTUM';
+  /** 不隨股票檔數放大初始資金（散戶大軍固定 1,000 億）。 */
+  skipPoolScale?: boolean;
   /** 是否允許在保證金跌破門檻時觸發爆倉強制平倉 */
   canLiquidate: boolean;
   /** 換日可用現金補血門檻比例（相對於 initialCash * 0.8；0 代表不補血） */
@@ -450,5 +453,20 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     holdingWeight: 0.012,
     canLiquidate: true,
     topUpRatio: 0.4,
+  },
+  {
+    id: 'retail_mob_1',
+    name: '散戶大軍（無腦跟風、五檔掛單）',
+    group: 'RETAIL',
+    traderTier: 'RETAIL',
+    strategy: 'RETAIL_MOB',
+    initialCash: 100_000_000_000,
+    skipPoolScale: true,
+    leverage: 1,
+    creditLimit: 0,
+    aggression: 1.0,
+    holdingWeight: 0.003,
+    canLiquidate: false,
+    topUpRatio: 0.5,
   },
 ];

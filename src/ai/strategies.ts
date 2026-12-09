@@ -1609,6 +1609,20 @@ export async function executeRetailSwarmStrategy(
     return;
   }
 
+  // 追高殺低派漲跌停追加（老大 12-09 定）：貼漲停再多追一倍、貼跌停再多殺一倍。
+  if (isMomentum && !isFutures && (ob.lastPrice >= ob.limitUp || ob.lastPrice <= ob.limitDown)) {
+    const atUp = ob.lastPrice >= ob.limitUp;
+    const qty = retailMicroTake;
+    if (atUp) {
+      const afford = Math.floor(acc.buyingPower / (ob.limitUp * 1000));
+      const n = Math.min(qty, maxRetailPos - inv, Math.max(0, afford));
+      if (n > 0) await ctx.safeTakeOrder(bot.id, symbol, 'BUY', ob.limitUp, n, bot.traderTier);
+    } else if (inv > 0) {
+      const n = Math.min(qty, inv);
+      if (n > 0) await ctx.safeTakeOrder(bot.id, symbol, 'SELL', ob.limitDown, n, bot.traderTier);
+    }
+  }
+
   const baseAskStart = TickSystem.stepUp(ob.lastPrice, isFutures);
   const baseBidStart = TickSystem.stepDown(ob.lastPrice, isFutures);
 
@@ -1776,6 +1790,59 @@ export async function executeRetailSwarmStrategy(
         const qty = Math.min(bestAsk.visibleQuantity, retailMicroTake);
         await ctx.safeTakeOrder(bot.id, symbol, 'BUY', bestAsk.price, qty, bot.traderTier);
       }
+    }
+  }
+}
+
+export async function executeRetailMobStrategy(
+  ctx: StrategyContext,
+  bot: BotProfile,
+  symbol: string,
+  _liqScale: number,
+  floatLots: number
+): Promise<void> {
+  const { market, rng } = ctx;
+  if (market.isFuturesSymbol(symbol)) return;
+  if (market.getGameClock().session !== 'TRADING') return;
+
+  const ob = market.getOrderBook(symbol);
+  if (ob.lastPrice <= 0) return;
+  const acc = market.getAccountState(bot.id);
+  const inv = acc.positions[symbol]?.quantity ?? 0;
+  const maxLong = Math.max(300, Math.round(floatLots * 0.012));
+
+  // 1) 被動外資式五檔：上下各五層、每層 1~3 張
+  if (rng.next() < 0.85) {
+    let bidP = TickSystem.stepDown(ob.lastPrice, false);
+    let askP = TickSystem.stepUp(ob.lastPrice, false);
+    for (let lvl = 0; lvl < 5; lvl++) {
+      if (inv < maxLong && TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, false)) {
+        const q = 1 + Math.floor(rng.next() * 3);
+        await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidP, q, false, q, bot.traderTier);
+      }
+      if (inv > 0 && TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, false)) {
+        const q = 1 + Math.floor(rng.next() * 3);
+        await ctx.placeSplitBookOrders(bot.id, symbol, 'SELL', askP, q, false, q, bot.traderTier);
+      }
+      bidP = TickSystem.stepDown(bidP, false);
+      askP = TickSystem.stepUp(askP, false);
+    }
+  }
+
+  // 2) 無腦主動：不管價格，55% 機率隨機挑一邊吃 1~6 張
+  if (rng.next() < 0.55) {
+    const wantBuy = inv <= 0 ? true : rng.next() < 0.5;
+    const best = wantBuy ? ob.asks[0] : ob.bids[0];
+    if (!best || best.price <= 0) return;
+    if (wantBuy) {
+      if (inv >= maxLong) return;
+      const afford = Math.floor(acc.buyingPower / (best.price * 1000));
+      const qty = Math.min(1 + Math.floor(rng.next() * 6), maxLong - inv, Math.max(0, afford));
+      if (qty > 0) await ctx.safeTakeOrder(bot.id, symbol, 'BUY', best.price, qty, bot.traderTier);
+    } else {
+      if (inv <= 0) return;
+      const qty = Math.min(1 + Math.floor(rng.next() * 6), inv);
+      if (qty > 0) await ctx.safeTakeOrder(bot.id, symbol, 'SELL', best.price, qty, bot.traderTier);
     }
   }
 }

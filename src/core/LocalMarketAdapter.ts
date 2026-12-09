@@ -398,14 +398,15 @@ export class LocalMarketAdapter implements IMarketAdapter {
       this.marketMakerId = cloned.id;
     }
 
-    const totalCapital = Math.round(cloned.initialCash * this.poolScale);
+    const cashScale = cloned.skipPoolScale ? 1 : this.poolScale;
+    const totalCapital = Math.round(cloned.initialCash * cashScale);
     this.accountGroupMap.set(cloned.id, cloned.group);
     this.accountManager.createAccount(
       cloned.id,
       cloned.traderTier,
       totalCapital,
       cloned.leverage,
-      Math.round(cloned.creditLimit * this.poolScale)
+      Math.round(cloned.creditLimit * cashScale)
     );
 
     if (cloned.holdingWeight && cloned.holdingWeight > 0) {
@@ -1670,7 +1671,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
     for (const bot of this.botProfiles) {
       if (bot.topUpRatio > 0) {
-        const target = Math.round(bot.initialCash * this.poolScale * 0.8);
+        const target = Math.round(bot.initialCash * (bot.skipPoolScale ? 1 : this.poolScale) * 0.8);
         const minThreshold = Math.round(target * bot.topUpRatio);
         this.accountManager.topUpAccountIfBelow(bot.id, minThreshold, target);
       }

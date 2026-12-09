@@ -12,6 +12,7 @@ import {
   executeOvernightDayTraderStrategy,
   executePassiveLongFundStrategy,
   executePropDealerStrategy,
+  executeRetailMobStrategy,
   executeRetailSwarmStrategy,
   executeValueInstitutionStrategy,
   type DiagReason,
@@ -666,6 +667,8 @@ export class MarketMakerBot {
           await executePassiveLongFundStrategy(this.strategyCtx, bot, symbol, refPrice, newsBias, liqScale, floatLots);
         } else if (bot.strategy === 'ACTIVE_ETF_FUND') {
           await executeActiveEtfFundStrategy(this.strategyCtx, bot, symbol, refPrice, newsBias, liqScale, floatLots);
+        } else if (bot.strategy === 'RETAIL_MOB') {
+          await executeRetailMobStrategy(this.strategyCtx, bot, symbol, liqScale, floatLots);
         }
       }
     }
