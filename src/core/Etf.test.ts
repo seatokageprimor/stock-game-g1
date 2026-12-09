@@ -48,6 +48,42 @@ describe('大盤 ETF 與開局價隨機化', () => {
     expect(TickSystem.calcLimitUp(20_000, true, 0.3)).toBe(22_000);
   });
 
+  it('ETF 跳動固定 0.1，不跟台股市價級距跑', async () => {
+    const market = new LocalMarketAdapter(1_000_000, undefined, undefined, 20261209);
+    // TW50 開盤 100 元：台股級距在 100~500 是 0.5，ETF 要強制 0.1
+    expect(TickSystem.getTickSize(100)).toBe(0.5);
+    expect(market.getPriceTickSize('TW50')).toBe(0.1);
+    expect(market.getOrderBook('TW50').tickSize).toBe(0.1);
+    expect(market.getPriceTickSize('TW3L')).toBe(0.1);
+
+    market.skipCurrentPhase();
+    const player = market.getDefaultPlayerId();
+    const placed = await market.placeOrder({
+      accountId: player,
+      symbol: 'TW50',
+      side: 'BUY',
+      type: 'LIMIT',
+      price: 100.1,
+      quantity: 1,
+    });
+    expect(placed.status).not.toBe('REJECTED');
+
+    let error: unknown = null;
+    try {
+      await market.placeOrder({
+        accountId: player,
+        symbol: 'TW50',
+        side: 'BUY',
+        type: 'LIMIT',
+        price: 100.05,
+        quantity: 1,
+      });
+    } catch (err) {
+      error = err;
+    }
+    expect((error as { code?: string })?.code).toBe('PRICE');
+  });
+
   it('ETF 錨點＝昨收×(1＋指數漲跌幅×槓桿)，且 ETF 成交不影響指數', async () => {
     const market = new LocalMarketAdapter(5_000_000, undefined, undefined, 77);
     const bot = new MarketMakerBot(market);
@@ -65,7 +101,8 @@ describe('大盤 ETF 與開局價隨機化', () => {
       const raw = market.getRefPrice(symbol) * (1 + indexChangePct * info.leverage);
       const expected = TickSystem.snapPrice(
         Math.max(ob.limitDown, Math.min(ob.limitUp, raw)),
-        false
+        false,
+        market.getPriceTickSize(symbol)
       );
       expect(info.anchor).toBe(expected);
 

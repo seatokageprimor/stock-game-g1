@@ -126,6 +126,8 @@ export class LocalMarketAdapter implements IMarketAdapter {
   private static readonly MAX_INITIAL_FLOAT_RATIO = 0.85;
   private static readonly MAX_FLOW_HISTORY_DAYS = 60;
   static readonly SHORT_LENDER_ACCOUNT_ID = 'prop_dealer_1';
+  /** ETF 固定跳動單位：不跟台股價格級距跑，100 元附近也是 0.1（老大 12-09 定）。 */
+  static readonly ETF_TICK_SIZE = 0.1;
   static readonly DAILY_SHORT_BORROW_RATE = 0.0001; // 每日借券息 0.01%（年化約 3.65%）
 
   readonly rng: Rng;
@@ -611,6 +613,13 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return Boolean(this.symbols.get(symbol)?.isEtf);
   }
 
+  /** 這一檔目前的跳動單位（ETF 固定 0.1；個股依價格級距、期貨 1 點）。 */
+  getPriceTickSize(symbol: string): number {
+    const ctx = this.symbols.get(symbol);
+    if (!ctx) return 0.1;
+    return ctx.engine.getPriceTick();
+  }
+
   getEtfInfo(symbol: string): {
     symbol: string;
     leverage: number;
@@ -644,7 +653,11 @@ export class LocalMarketAdapter implements IMarketAdapter {
         : 0;
     const raw = ctx.engine.getRefPrice() * (1 + indexChangePct * leverage);
     const ob = ctx.engine.getOrderBookSnapshot(1);
-    return TickSystem.snapPrice(Math.max(ob.limitDown, Math.min(ob.limitUp, raw)), false);
+    return TickSystem.snapPrice(
+      Math.max(ob.limitDown, Math.min(ob.limitUp, raw)),
+      false,
+      LocalMarketAdapter.ETF_TICK_SIZE
+    );
   }
 
   getFuturesSettlementInfo(): {
@@ -1863,7 +1876,8 @@ export class LocalMarketAdapter implements IMarketAdapter {
   ): void {
     // 槓桿 ETF 的單日漲跌幅＝槓桿倍數 × 10%（正三倍＝±30%），原型 ETF 與個股維持 ±10%。
     const limitRatio = isEtf ? 0.1 * Math.max(1, etfLeverage) : 0.1;
-    const engine = new MatchingEngine(symbol, refPrice, refPrice, false, limitRatio);
+    const tickSize = isEtf ? LocalMarketAdapter.ETF_TICK_SIZE : undefined;
+    const engine = new MatchingEngine(symbol, refPrice, refPrice, false, limitRatio, tickSize);
     engine.setCallAuctionMode(this.lastAppliedSession === 'PRE_OPEN' || this.lastAppliedSession === 'PRE_CLOSE');
     const aggregator = new CandleAggregator();
     const ob = engine.getOrderBookSnapshot();
@@ -2759,12 +2773,14 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
       const dayRef = savedSym.refPrice ?? savedSym.lastPrice;
       const limitRatio = ctx.isEtf ? 0.1 * Math.max(1, ctx.etfLeverage ?? 1) : 0.1;
+      const tickSize = ctx.isEtf ? LocalMarketAdapter.ETF_TICK_SIZE : undefined;
       const engine = new MatchingEngine(
         sym,
         dayRef,
         savedSym.lastPrice,
         Boolean(ctx.isFutures),
-        limitRatio
+        limitRatio,
+        tickSize
       );
       engine.setCallAuctionMode(restoredSession === 'PRE_OPEN' || restoredSession === 'PRE_CLOSE');
       const aggregator = new CandleAggregator();

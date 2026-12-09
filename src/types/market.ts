@@ -240,6 +240,8 @@ export interface OrderBookSnapshot {
   isSimulated?: boolean;
   simulatedPrice?: number;
   simulatedVolume?: number;
+  /** 這一檔的跳動單位（ETF 固定 0.1；個股依價格級距、期貨 1 點）。 */
+  tickSize?: number;
 }
 
 export interface Position {

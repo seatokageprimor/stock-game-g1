@@ -40,6 +40,8 @@ export class MatchingEngine {
   private limitDown: number;
   /** 單日漲跌幅上限（0.1＝±10%）；槓桿 ETF 由 LocalMarketAdapter 依槓桿倍數放大。 */
   readonly limitRatio: number;
+  /** 固定跳動單位；ETF 用 0.1（不看台股價格級距），個股／期貨不設。 */
+  readonly tickSize?: number;
   private seq = 0;
   private callAuctionMode = false;
   private lastSimulatedQuote: CallAuctionQuote | null = null;
@@ -49,19 +51,21 @@ export class MatchingEngine {
     refPrice: number,
     currentLastPrice?: number,
     isFutures = false,
-    limitRatio = 0.1
+    limitRatio = 0.1,
+    tickSize?: number
   ) {
     this.symbol = symbol;
     this.isFutures = isFutures;
     this.limitRatio = isFutures ? 0.1 : limitRatio;
+    this.tickSize = !isFutures && tickSize && tickSize > 0 ? tickSize : undefined;
     const safeRef = Number.isFinite(refPrice) && refPrice > 0 ? refPrice : 100;
     this.refPrice = safeRef;
     this.lastPrice =
       currentLastPrice !== undefined && Number.isFinite(currentLastPrice) && currentLastPrice > 0
         ? currentLastPrice
         : safeRef;
-    this.limitUp = TickSystem.calcLimitUp(safeRef, this.isFutures, this.limitRatio);
-    this.limitDown = TickSystem.calcLimitDown(safeRef, this.isFutures, this.limitRatio);
+    this.limitUp = TickSystem.calcLimitUp(safeRef, this.isFutures, this.limitRatio, this.tickSize);
+    this.limitDown = TickSystem.calcLimitDown(safeRef, this.isFutures, this.limitRatio, this.tickSize);
   }
 
   getRefPrice(): number {
@@ -233,11 +237,11 @@ export class MatchingEngine {
     this.trades = [];
     this.lastSimulatedQuote = null;
 
-    const nextRef = TickSystem.snapPrice(this.lastPrice, this.isFutures);
+    const nextRef = TickSystem.snapPrice(this.lastPrice, this.isFutures, this.tickSize);
     this.refPrice = nextRef;
     this.lastPrice = nextRef;
-    this.limitUp = TickSystem.calcLimitUp(nextRef, this.isFutures, this.limitRatio);
-    this.limitDown = TickSystem.calcLimitDown(nextRef, this.isFutures, this.limitRatio);
+    this.limitUp = TickSystem.calcLimitUp(nextRef, this.isFutures, this.limitRatio, this.tickSize);
+    this.limitDown = TickSystem.calcLimitDown(nextRef, this.isFutures, this.limitRatio, this.tickSize);
 
     return {
       refPrice: this.refPrice,
@@ -248,11 +252,11 @@ export class MatchingEngine {
 
   /** 新局開場價隨機化：把參考價、最新價、漲跌停一起重設（讀檔不呼叫）。 */
   resetOpeningQuote(price: number): void {
-    const safe = TickSystem.snapPrice(Math.max(1, price), this.isFutures);
+    const safe = TickSystem.snapPrice(Math.max(1, price), this.isFutures, this.tickSize);
     this.refPrice = safe;
     this.lastPrice = safe;
-    this.limitUp = TickSystem.calcLimitUp(safe, this.isFutures, this.limitRatio);
-    this.limitDown = TickSystem.calcLimitDown(safe, this.isFutures, this.limitRatio);
+    this.limitUp = TickSystem.calcLimitUp(safe, this.isFutures, this.limitRatio, this.tickSize);
+    this.limitDown = TickSystem.calcLimitDown(safe, this.isFutures, this.limitRatio, this.tickSize);
     this.bids = [];
     this.asks = [];
     this.stopOrders = [];
@@ -298,7 +302,7 @@ export class MatchingEngine {
       if (
         price === undefined ||
         !Number.isFinite(price) ||
-        !TickSystem.isValidPrice(price, this.limitUp, this.limitDown, this.isFutures)
+        !TickSystem.isValidPrice(price, this.limitUp, this.limitDown, this.isFutures, this.tickSize)
       ) {
         throw new Error(`委託價格 ${price} 超出漲跌停或不符合跳動單位`);
       }
@@ -428,7 +432,13 @@ export class MatchingEngine {
       isSimulated: this.callAuctionMode,
       simulatedPrice: simQuote?.price,
       simulatedVolume: simQuote?.volume,
+      tickSize: this.getPriceTick(),
     };
+  }
+
+  /** 這一檔目前的跳動單位（ETF 固定 0.1、期貨 1、個股依價格級距）。 */
+  getPriceTick(): number {
+    return TickSystem.getTickSize(this.lastPrice, this.isFutures, this.tickSize);
   }
 
   getOpenOrders(accountId?: string): Order[] {

@@ -95,8 +95,8 @@ const TARGET_DAILY_TURNOVER_5X: Record<string, number> = {
   '1017': 0.0500,
   '1018': 0.0350,
   // 大盤 ETF 成交量目標（張數周轉率），讓散戶真的會去追這兩檔
-  'TW50': 0.1000,
-  'TW3L': 0.1500,
+  'TW50': 0.1400,
+  'TW3L': 0.2000,
 };
 
 export function calcTickVolumeBudget(
@@ -825,13 +825,13 @@ async function executePropDealerEtfMarketMaking(
   if (anchor <= 0) return;
 
   const ob = market.getOrderBook(symbol);
-  const tickSize = TickSystem.getTickSize(anchor, false);
+  const tickSize = ob.tickSize ?? 0.1; // ETF 固定 0.1 tick（LocalMarketAdapter.ETF_TICK_SIZE）
   const inv = market.getAccountState(bot.id).positions[symbol]?.quantity ?? 0;
   const invRatio = Math.max(-1, Math.min(1, inv / Math.max(1, params.maxInventory)));
 
   // 庫存偏移：多單過高就把中心往下挪（inventorySkewFactor 0.4 → 最多約 2.4 檔）
   const skewTicks = Math.round(invRatio * params.inventorySkewFactor * 6);
-  const center = TickSystem.snapPrice(anchor - skewTicks * tickSize, false);
+  const center = TickSystem.snapPrice(anchor - skewTicks * tickSize, false, tickSize);
 
   // 主動對齊：盤中錨點離開現價 2 檔以上時，先用一張限價單吃到錨點附近，
   // 避免「沒人交易 → ETF 卡在昨天價位」；這張單若沒吃完就留著當報價，下個 tick 會清掉。
@@ -862,12 +862,13 @@ async function executePropDealerEtfMarketMaking(
 
   let bidP = center;
   let askP = center;
-  for (let lvl = 1; lvl <= 5; lvl++) {
-    bidP = TickSystem.stepDown(bidP, false);
-    askP = TickSystem.stepUp(askP, false);
+  // 0.1 一檔後五檔只蓋 0.5 元，ETF 鋪到 8 檔才撐得住流動性。
+  for (let lvl = 1; lvl <= 8; lvl++) {
+    bidP = TickSystem.stepDown(bidP, false, tickSize);
+    askP = TickSystem.stepUp(askP, false, tickSize);
     const depthMult = 1 + (lvl - 1) * 0.18;
 
-    if (inv < params.maxInventory && TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, false)) {
+    if (inv < params.maxInventory && TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, false, tickSize)) {
       const buyScale = Math.max(0.3, 1 - Math.max(0, invRatio) * 0.7);
       const q = Math.max(
         1,
@@ -876,7 +877,7 @@ async function executePropDealerEtfMarketMaking(
       await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidP, q, false, q, bot.traderTier, true, true);
     }
 
-    if (inv > -params.maxInventory && TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, false)) {
+    if (inv > -params.maxInventory && TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, false, tickSize)) {
       const sellScale = Math.max(0.3, 1 + invRatio * 0.7);
       const q = Math.max(
         1,
@@ -1781,6 +1782,7 @@ export async function executeRetailSwarmStrategy(
   }
 
   const ob = market.getOrderBook(symbol);
+  const tick = ob.tickSize ?? TickSystem.getTickSize(ob.lastPrice, isFutures);
   const capTier = market.getStockCapTier(symbol);
   const acc = market.getAccountState(bot.id);
   const pos = acc.positions[symbol];
@@ -1859,8 +1861,8 @@ export async function executeRetailSwarmStrategy(
     }
   }
 
-  const baseAskStart = TickSystem.stepUp(ob.lastPrice, isFutures);
-  const baseBidStart = TickSystem.stepDown(ob.lastPrice, isFutures);
+  const baseAskStart = TickSystem.stepUp(ob.lastPrice, isFutures, tick);
+  const baseBidStart = TickSystem.stepDown(ob.lastPrice, isFutures, tick);
 
   if (inv > 0) {
     const takeSmallProfit = isMomentum
@@ -1884,7 +1886,7 @@ export async function executeRetailSwarmStrategy(
           Math.min(ob.bids[0].visibleQuantity, Math.min(inv, retailMicroTake)),
           bot.traderTier
         );
-      } else if (TickSystem.isValidPrice(baseAskStart, ob.limitUp, ob.limitDown, isFutures)) {
+      } else if (TickSystem.isValidPrice(baseAskStart, ob.limitUp, ob.limitDown, isFutures, tick)) {
         await ctx.placeSplitBookOrders(bot.id, symbol, 'SELL', baseAskStart, sellQty, false, sellQty, bot.traderTier);
       }
       return;
@@ -1893,7 +1895,7 @@ export async function executeRetailSwarmStrategy(
     const coverQty = Math.min(Math.abs(inv), retailQueueQty);
     if (rng.next() < 0.4 && ob.asks[0]) {
       await ctx.safeTakeOrder(bot.id, symbol, 'BUY', ob.asks[0].price, Math.min(ob.asks[0].visibleQuantity, retailMicroTake), bot.traderTier);
-    } else if (TickSystem.isValidPrice(baseBidStart, ob.limitUp, ob.limitDown, isFutures)) {
+    } else if (TickSystem.isValidPrice(baseBidStart, ob.limitUp, ob.limitDown, isFutures, tick)) {
       await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', baseBidStart, coverQty, false, coverQty, bot.traderTier);
     }
     return;
@@ -1931,13 +1933,13 @@ export async function executeRetailSwarmStrategy(
         newsBias < -0.2;
 
   if (ob.lastPrice >= ob.limitUp && ob.asks.length === 0 && inv < maxRetailPos) {
-    let p = TickSystem.stepDown(ob.limitUp, isFutures);
+    let p = TickSystem.stepDown(ob.limitUp, isFutures, tick);
     for (let i = 0; i < 5; i++) {
-      if (TickSystem.isValidPrice(p, ob.limitUp, ob.limitDown, isFutures)) {
+      if (TickSystem.isValidPrice(p, ob.limitUp, ob.limitDown, isFutures, tick)) {
         const q = Math.min(5, retailQueueQty + (i === 0 ? 1 : 0));
         await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', p, q, false, q, bot.traderTier);
       }
-      p = TickSystem.stepDown(p, isFutures);
+      p = TickSystem.stepDown(p, isFutures, tick);
     }
     return;
   }
@@ -1955,13 +1957,13 @@ export async function executeRetailSwarmStrategy(
     }
     let askP = baseAskStart;
     for (let lvl = 1; lvl <= 4; lvl++) {
-      if (TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, isFutures)) {
+      if (TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, isFutures, tick)) {
         const q = Math.min(lvl <= 2 ? retailQueueQty : 1, maxSellableLots);
         if (q > 0) {
           await ctx.placeSplitBookOrders(bot.id, symbol, 'SELL', askP, q, false, q, bot.traderTier);
         }
       }
-      askP = TickSystem.stepUp(askP, isFutures);
+      askP = TickSystem.stepUp(askP, isFutures, tick);
     }
     return;
   }
@@ -1981,19 +1983,19 @@ export async function executeRetailSwarmStrategy(
     }
     let bidP = baseBidStart;
     for (let lvl = 1; lvl <= 4; lvl++) {
-      if (TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, isFutures)) {
+      if (TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, isFutures, tick)) {
         const q = (lvl <= 2 ? retailQueueQty : 1) * sizeMult;
         await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidP, q, false, q, bot.traderTier);
       }
-      bidP = TickSystem.stepDown(bidP, isFutures);
+      bidP = TickSystem.stepDown(bidP, isFutures, tick);
     }
     return;
   }
 
-  if (TickSystem.isValidPrice(baseBidStart, ob.limitUp, ob.limitDown, isFutures)) {
+  if (TickSystem.isValidPrice(baseBidStart, ob.limitUp, ob.limitDown, isFutures, tick)) {
     await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', baseBidStart, retailQueueQty, false, retailQueueQty, bot.traderTier);
   }
-  if (canSell && TickSystem.isValidPrice(baseAskStart, ob.limitUp, ob.limitDown, isFutures)) {
+  if (canSell && TickSystem.isValidPrice(baseAskStart, ob.limitUp, ob.limitDown, isFutures, tick)) {
     const askQ = Math.min(retailQueueQty, maxSellableLots);
     if (askQ > 0) {
       await ctx.placeSplitBookOrders(bot.id, symbol, 'SELL', baseAskStart, askQ, false, askQ, bot.traderTier);
@@ -2038,10 +2040,11 @@ export async function executeRetailMobStrategy(
   floatLots: number
 ): Promise<void> {
   const { market, rng } = ctx;
-  if (market.isFuturesSymbol(symbol) || market.isEtfSymbol(symbol)) return;
+  if (market.isFuturesSymbol(symbol)) return;
   if (market.getGameClock().session !== 'TRADING') return;
 
   const ob = market.getOrderBook(symbol);
+  const tick = ob.tickSize ?? TickSystem.getTickSize(ob.lastPrice, false);
   if (ob.lastPrice <= 0) return;
   const acc = market.getAccountState(bot.id);
   const inv = acc.positions[symbol]?.quantity ?? 0;
@@ -2064,19 +2067,19 @@ export async function executeRetailMobStrategy(
   const baseQty = Math.max(minBase, Math.min(560, Math.round(tickBudget * 4.6)));
   const sliceQty = Math.max(12, Math.round(35 * Math.max(0.5, liqScale) * (0.85 + rng.next() * 0.35)));
 
-  let bidP = TickSystem.stepDown(ob.lastPrice, false);
-  let askP = TickSystem.stepUp(ob.lastPrice, false);
+  let bidP = TickSystem.stepDown(ob.lastPrice, false, tick);
+  let askP = TickSystem.stepUp(ob.lastPrice, false, tick);
   for (let i = 0; i < levels; i++) {
     const stepFactor = i === 0 ? 1.0 : i <= 3 ? 1.25 : 1.55;
     const qty = Math.max(2, Math.round(baseQty * stepFactor));
-    if (inv < maxLong && TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, false)) {
+    if (inv < maxLong && TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, false, tick)) {
       await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidP, qty, true, sliceQty, bot.traderTier, true, true);
     }
-    if (inv > -maxShort && TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, false)) {
+    if (inv > -maxShort && TickSystem.isValidPrice(askP, ob.limitUp, ob.limitDown, false, tick)) {
       await ctx.placeSplitBookOrders(bot.id, symbol, 'SELL', askP, qty, true, sliceQty, bot.traderTier, true, true);
     }
-    bidP = TickSystem.stepDown(bidP, false);
-    askP = TickSystem.stepUp(askP, false);
+    bidP = TickSystem.stepDown(bidP, false, tick);
+    askP = TickSystem.stepUp(askP, false, tick);
   }
 
   // 2) 無腦主動：不管價格，照量能機率隨機挑一邊吃

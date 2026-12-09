@@ -395,6 +395,8 @@ export const DEFAULT_STOCKS: StockConfig[] = [
   // 老大 12-09 定：新增兩檔大盤 ETF（原型 1 倍／正三倍 3 倍）。
   // 12-09 晚改：不用真實 ETF 代號與名稱，改成寶島大盤五十／寶島大盤正三倍；
   // 漲跌幅依槓桿倍數放大（原型 ±10%、正三倍 ±30%，見 TickSystem.calcLimitUp）。
+  // 跳動單位固定 0.1（LocalMarketAdapter.ETF_TICK_SIZE），不跟台股價格級距跑；
+  // 造市張數與庫存上限加大（23:40 老大要「稍微加強流動性」）。
   // 不走個股估值邏輯：價格由自營商造市錨定「昨收 × (1 + 指數漲跌幅 × 槓桿)」，
   // 且不計入市值加權指數（避免 ETF 市值重複計入大盤）。
   // 股本張數刻意做小，只是讓流動性深度與庫存上限有依據。
@@ -406,8 +408,8 @@ export const DEFAULT_STOCKS: StockConfig[] = [
     totalCapitalLots: 40_000,
     floatLots: 40_000,
     beta: 1.0,
-    baseOrderSize: 40,
-    maxInventory: 4_000,
+    baseOrderSize: 50,
+    maxInventory: 5_000,
     instMaxLots: 5_000,
     valuationModel: 'PE',
     eps: 10.0,
@@ -428,8 +430,8 @@ export const DEFAULT_STOCKS: StockConfig[] = [
     totalCapitalLots: 30_000,
     floatLots: 30_000,
     beta: 1.0,
-    baseOrderSize: 25,
-    maxInventory: 2_000,
+    baseOrderSize: 35,
+    maxInventory: 2_500,
     instMaxLots: 4_000,
     valuationModel: 'PE',
     eps: 5.0,

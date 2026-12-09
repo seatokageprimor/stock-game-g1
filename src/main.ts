@@ -403,7 +403,10 @@ function boot() {
     if (!gameStarted || market.isIndexSymbol(currentSymbol)) return;
     const isFut = market.isFuturesSymbol(currentSymbol);
     const ref = price > 0 ? price : market.getOrderBook(currentSymbol).lastPrice;
-    priceInput.step = String(TickSystem.getTickSize(ref, isFut));
+    // ETF 固定 0.1 一檔（不看台股級距），其餘照價格級距。
+    priceInput.step = String(
+      market.isEtfSymbol(currentSymbol) ? market.getPriceTickSize(currentSymbol) : TickSystem.getTickSize(ref, isFut)
+    );
   }
 
   function fillOrderPrice(price: number) {
