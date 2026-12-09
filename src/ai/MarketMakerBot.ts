@@ -120,7 +120,7 @@ export class MarketMakerBot {
   private getBaseLevelHealth(symbol: string): number {
     const capTier = this.market.getStockCapTier(symbol);
     const rand = this.market.rng.next();
-    if (capTier === 'LARGE') return 650 + Math.floor(rand * 200);
+    if (capTier === 'LARGE') return 900 + Math.floor(rand * 250);
     if (capTier === 'MID') return 180 + Math.floor(rand * 70);
     return 55 + Math.floor(rand * 30);
   }
@@ -822,7 +822,7 @@ export class MarketMakerBot {
       const maxLevelTotal = isLevel1
         ? Math.max(1, side === 'SELL' ? health.askRemaining : health.bidRemaining)
         : capTier === 'LARGE'
-          ? 650
+          ? 900
           : capTier === 'MID'
             ? 220
             : 75;

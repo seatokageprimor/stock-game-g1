@@ -171,6 +171,13 @@ function getCapTierParticipation(
   return 1.0;
 }
 
+/** 散戶單股上限（張）：小型 3%／中型 2%／大型 1.2% 流通張數，夾在 50~6,000 張。 */
+export function getRetailMaxLots(capTier: CapTier, floatLots: number, isFutures = false): number {
+  if (isFutures) return 250;
+  const ratio = capTier === 'SMALL' ? 0.03 : capTier === 'MID' ? 0.02 : 0.012;
+  return Math.max(50, Math.min(6_000, Math.round(floatLots * ratio)));
+}
+
 async function protectFuturesMargin(
   ctx: StrategyContext,
   bot: BotProfile,
@@ -633,6 +640,15 @@ export async function executePassiveLongFundStrategy(
   const capWeight = getCapTierParticipation(capTier, bot.group, bot.id, false);
   const sectorMult = getSectorMultiplier(market, symbol, bot);
   const weightScale = Math.max(0.5, bot.aggression * sectorMult * capWeight);
+  // 12-09 老大定：權值五檔以壽險＋外資價值為主，被動 ETF 其次。
+  const bookMult =
+    capTier === 'LARGE'
+      ? bot.id === 'life_insurer_fund'
+        ? 1.6
+        : bot.id === 'passive_etf_giant'
+          ? 0.6
+          : 1.0
+      : 1.0;
 
   const acc = market.getAccountState(bot.id);
   const inv = acc.positions[symbol]?.quantity ?? 0;
@@ -655,10 +671,11 @@ export async function executePassiveLongFundStrategy(
   const askMult = Math.max(0.55, Math.min(1.85, 1.05 - flowShift - dipSupport * 0.8 + rallyTrim));
 
   const minBaseByTier = capTier === 'LARGE' ? 15 : capTier === 'MID' ? 8 : 3;
-  const baseQty = Math.max(
+  const rawBaseQty = Math.max(
     minBaseByTier,
     Math.min(560, Math.round(tickBudget * (capTier === 'LARGE' ? 2.6 : 1.8) * weightScale * 1.2))
   );
+  const baseQty = Math.max(2, Math.round(rawBaseQty * bookMult));
   const sliceQty = Math.max(12, Math.round(35 * Math.max(0.5, liqScale) * capWeight * (0.85 + rng.next() * 0.35)));
 
   const levels = capTier === 'LARGE' ? 8 : 6;
@@ -895,8 +912,13 @@ export async function executeValueInstitutionStrategy(
   const insidePeBand = !aboveUpperBand && !belowLowerBand;
 
   const largeWallBoost = capTier === 'LARGE' ? 1.85 : 1.25;
+  // 12-09 老大定：權值五檔由外資價值當主要提供者。
+  const bookMult =
+    capTier === 'LARGE' && (bot.id === 'foreign_value_1' || bot.id === 'foreign_sovereign_1')
+      ? 1.8
+      : 1.0;
   const zoneWallScale = (insidePeBand ? 1.15 : 1.55) * largeWallBoost;
-  const baseWall = Math.max(6, Math.round(maxLongLots * 0.0028 * zoneWallScale * 1.2));
+  const baseWall = Math.max(6, Math.round(maxLongLots * 0.0028 * zoneWallScale * 1.2 * bookMult));
   const sliceVisible = Math.max(10, Math.round(48 * liqScale * capWeight * largeWallBoost * (0.8 + rng.next() * 0.45)));
 
   const biasValuationShift = (sectorMult - 1) * 0.055;
@@ -1619,10 +1641,7 @@ export async function executeRetailSwarmStrategy(
   // 12-09 老大修：散戶張數與出手頻率都要跟個股流動性掛鉤。
   // 以前每檔都固定 1~5 張、每 tick 都出手，小股票一天被兩個散戶帳號吃掉 1,500 張直接拉到漲停。
   // 現在用該股每 tick 的量能預算（流通張數 × 目標周轉率 ÷ 1200）當上限，散戶一個帳號只吃 30%。
-  const retailFloatCapRatio = capTier === 'SMALL' ? 0.03 : capTier === 'MID' ? 0.02 : 0.012;
-  const maxRetailPos = isFutures
-    ? 250
-    : Math.max(50, Math.min(6_000, Math.round(floatLots * retailFloatCapRatio)));
+  const maxRetailPos = getRetailMaxLots(capTier, floatLots, isFutures);
 
   const sentiment = market.getMarketSentiment();
   const isPanic = sentiment.fearIndex >= 68;
