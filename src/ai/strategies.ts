@@ -227,12 +227,14 @@ export async function executeActiveEtfFundStrategy(
   const tradingDay = clock.tradingDay;
   const dayProgress = Math.max(0, Math.min(1, clock.dayElapsedRealSec / 780));
 
-  // 12-09 老大定：主動型 ETF 保留 20% 現金，每天最多再投入 10% 淨值。
-  // 例如 Day 1 最多投入 10~20%、Day 2 最多 20~30%，第 8 天之後固定最多 80%、現金 20%。
-  const targetMaxCashRatio = 0.20;
-  const dailyInvestedCap = Math.min(0.8, 0.1 * (tradingDay + dayProgress));
-  const investedRatio = 1 - cashRatio;
-  const canBuyMore = cashRatio > targetMaxCashRatio && investedRatio < dailyInvestedCap;
+  // 12-09 老大定：主動型 ETF 開局持股：現金 = 1:1，
+  // 再用 5 個交易日把現金從 50% 降到 10%（買到 90% 持股）。
+  let targetMaxCashRatio = 0.10;
+  if (tradingDay <= 5) {
+    const buildProgress = Math.min(1, ((tradingDay - 1) + dayProgress) / 5);
+    targetMaxCashRatio = 0.50 - (0.50 - 0.10) * buildProgress;
+  }
+  const canBuyMore = cashRatio > targetMaxCashRatio;
 
   const pos = acc.positions[symbol];
   const inv = pos?.quantity ?? 0;
