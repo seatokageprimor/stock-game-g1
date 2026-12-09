@@ -1,5 +1,6 @@
 import { OrderRejectError, type LocalMarketAdapter } from '../core/LocalMarketAdapter';
 import { TickSystem } from '../core/TickSystem';
+import { FUTURES_MULTIPLIER, FUTURES_SYMBOL } from '../config/stocks';
 import type { OrderBookSnapshot, OrderSide, TraderTier } from '../types/market';
 import type { BotProfile } from './bots.config';
 import {
@@ -371,9 +372,75 @@ export class MarketMakerBot {
     }
 
     if (session === 'TRADING') {
+      await this.rebalanceForeignHfHedges();
       for (const bot of bots) {
         if (bot.strategy === 'INDEX_PAIR_ARB') {
           await executeIndexPairArbStrategy(this.strategyCtx, bot);
+        }
+      }
+    }
+  }
+
+  /**
+   * 對沖基金避險（老大 12-09 定）：外資 MOMENTUM_WHALE 的現貨淨曝險，
+   * 用反向台指期避掉 60%。只避大方向、不看單筆，被動掛單成交也算在內。
+   * 目標口數 = -現貨淨曝險 × 60% ÷（IDXF 點數 × 100），上限 8,000 口；
+   * 差 3%（或 5 口）以上才補單，避免每 tick 追價；保證金吃緊時先不補。
+   */
+  private async rebalanceForeignHfHedges(): Promise<void> {
+    const hfs = this.market
+      .getBotProfiles()
+      .filter((b) => b.strategy === 'MOMENTUM_WHALE' && b.group === 'FOREIGN');
+    if (hfs.length === 0) return;
+
+    const futOb = this.market.getOrderBook(FUTURES_SYMBOL);
+    if (futOb.lastPrice <= 0) return;
+    const symbols = this.market.getRegisteredSymbols().filter((s) => !s.isFutures);
+
+    for (const bot of hfs) {
+      const state = this.market.getAccountState(bot.id);
+
+      // 保證金已經很緊就先別補，避免跟斷頭保護互相打架。
+      const futPos = state.positions[FUTURES_SYMBOL];
+      if (futPos && futPos.initialMargin && futPos.initialMargin > 0) {
+        const remaining = futPos.initialMargin + futPos.unrealizedPnl;
+        if (remaining < futPos.initialMargin * 0.6) continue;
+      }
+
+      let exposure = 0;
+      for (const inst of symbols) {
+        const qty = state.positions[inst.symbol]?.quantity ?? 0;
+        if (qty === 0) continue;
+        const ob = this.market.getOrderBook(inst.symbol);
+        if (ob.lastPrice <= 0) continue;
+        const beta = Math.max(0.6, Math.min(1.6, this.market.getSymbolBeta(inst.symbol)));
+        exposure += qty * 1000 * ob.lastPrice * beta;
+      }
+
+      const rawTarget = -Math.round((exposure * 0.6) / (futOb.lastPrice * FUTURES_MULTIPLIER));
+      const target = Math.max(-8_000, Math.min(8_000, rawTarget));
+      const current = state.positions[FUTURES_SYMBOL]?.quantity ?? 0;
+      const delta = target - current;
+      const deadband = Math.max(5, Math.round(Math.abs(target) * 0.03));
+      if (Math.abs(delta) < deadband) continue;
+
+      let remaining = Math.min(499, Math.abs(delta));
+      const side: 'BUY' | 'SELL' = delta > 0 ? 'BUY' : 'SELL';
+      while (remaining > 0) {
+        const chunk = Math.min(499, remaining);
+        try {
+          await this.market.placeOrder({
+            accountId: bot.id,
+            symbol: FUTURES_SYMBOL,
+            side,
+            type: 'MARKET',
+            quantity: chunk,
+            traderTier: bot.traderTier,
+          });
+          remaining -= chunk;
+        } catch (err) {
+          this.recordRejectError(FUTURES_SYMBOL, bot.id, err);
+          break;
         }
       }
     }

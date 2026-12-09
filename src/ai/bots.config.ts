@@ -33,6 +33,8 @@ export interface BotProfile {
     spotSymbol: string;
     triggerSpreadPct: number;
   };
+  /** 散戶分派（RETAIL_SWARM 專用）：DIP＝抄底派、MOMENTUM＝追高殺低派。 */
+  retailStyle?: 'DIP' | 'MOMENTUM';
   /** 是否允許在保證金跌破門檻時觸發爆倉強制平倉 */
   canLiquidate: boolean;
   /** 換日可用現金補血門檻比例（相對於 initialCash * 0.8；0 代表不補血） */
@@ -420,16 +422,32 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     topUpRatio: 0.5,
   },
   {
-    id: 'retail_swarm',
-    name: '散戶大軍',
+    id: 'retail_dip_1',
+    name: '散戶－抄底派',
     group: 'RETAIL',
     traderTier: 'RETAIL',
     strategy: 'RETAIL_SWARM',
-    initialCash: 400_000_000,
+    retailStyle: 'DIP',
+    initialCash: 450_000_000,
     leverage: 2,
-    creditLimit: 800_000_000,
-    aggression: 0.9,
-    holdingWeight: 0.015,
+    creditLimit: 900_000_000,
+    aggression: 0.95,
+    holdingWeight: 0.012,
+    canLiquidate: true,
+    topUpRatio: 0.4,
+  },
+  {
+    id: 'retail_momentum_1',
+    name: '散戶－追高殺低派',
+    group: 'RETAIL',
+    traderTier: 'RETAIL',
+    strategy: 'RETAIL_SWARM',
+    retailStyle: 'MOMENTUM',
+    initialCash: 450_000_000,
+    leverage: 2,
+    creditLimit: 900_000_000,
+    aggression: 1.0,
+    holdingWeight: 0.012,
     canLiquidate: true,
     topUpRatio: 0.4,
   },

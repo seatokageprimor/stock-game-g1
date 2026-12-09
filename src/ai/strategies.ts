@@ -1575,6 +1575,10 @@ export async function executeRetailSwarmStrategy(
   const isPanic = sentiment.fearIndex >= 68;
   const isFomo = sentiment.fearIndex <= 24;
   const changePct = refPrice > 0 ? (ob.lastPrice - refPrice) / refPrice : 0;
+  // 老大 12-09 定：散戶拆兩批。抄底派跌時買、漲時賣；追高殺低派大漲跟單、殺深了賣低點。
+  const style = bot.retailStyle ?? 'MIXED';
+  const isDip = style === 'DIP';
+  const isMomentum = style === 'MOMENTUM';
 
   const r1 = rng.next();
   const retailMicroTake = isPanic || isFomo
@@ -1603,11 +1607,16 @@ export async function executeRetailSwarmStrategy(
   const baseBidStart = TickSystem.stepDown(ob.lastPrice, isFutures);
 
   if (inv > 0) {
-    const takeSmallProfit = pnlPct >= 0.008 || changePct >= 0.012;
-    const breakevenExit = pnlPct >= -0.003 && pnlPct <= 0.004 && ob.lastPrice < vwap;
-    const stopLossExit = pnlPct <= -0.022 || (changePct <= -0.015 && ob.lastPrice < vwap);
+    const takeSmallProfit = isMomentum
+      ? false
+      : pnlPct >= (isDip ? 0.01 : 0.008) || changePct >= (isDip ? 0.015 : 0.012);
+    // 抄底派不砍低點，只在漲上去時賣；追高殺低派殺深了才砍。
+    const breakevenExit = !isDip && !isMomentum && pnlPct >= -0.003 && pnlPct <= 0.004 && ob.lastPrice < vwap;
+    const stopLossExit = isDip
+      ? false
+      : pnlPct <= -0.022 || (changePct <= -0.015 && ob.lastPrice < vwap);
 
-    if ((takeSmallProfit || breakevenExit || stopLossExit) && rng.next() < 0.65) {
+    if ((takeSmallProfit || breakevenExit || stopLossExit) && rng.next() < (isDip ? 0.75 : 0.65)) {
       const sellQty = Math.min(inv, retailQueueQty);
       const directSmashProb = stopLossExit ? 0.55 : 0.40;
       if (rng.next() < directSmashProb && ob.bids[0] && ob.bids[0].price >= ob.limitDown) {
@@ -1645,18 +1654,25 @@ export async function executeRetailSwarmStrategy(
     else if (t.aggressorSide === 'SELL') momentum -= 1;
   }
 
-  const bullMood =
-    (isFomo && changePct < 0.045) ||
-    (ob.lastPrice > vwap && momentum >= 1 && changePct < 0.045) ||
-    (changePct > 0.015 && changePct < 0.045) ||
-    indexDrift > 0.02 ||
-    newsBias > 0.2;
-  const bearMood =
-    (isPanic && changePct > -0.045) ||
-    (ob.lastPrice < vwap && momentum <= -1 && changePct > -0.045) ||
-    (changePct < -0.012 && changePct > -0.045) ||
-    indexDrift < -0.02 ||
-    newsBias < -0.2;
+  const bullMood = isDip
+    ? (changePct <= -0.012 || (ob.lastPrice < vwap && changePct <= 0) || indexDrift < -0.02) &&
+      inv < maxRetailPos
+    : isMomentum
+      ? (changePct > 0.01 || indexDrift > 0.02 || newsBias > 0.2) && inv < maxRetailPos
+      : (isFomo && changePct < 0.045) ||
+        (ob.lastPrice > vwap && momentum >= 1 && changePct < 0.045) ||
+        (changePct > 0.015 && changePct < 0.045) ||
+        indexDrift > 0.02 ||
+        newsBias > 0.2;
+  const bearMood = isDip
+    ? false
+    : isMomentum
+      ? changePct < -0.025 || (changePct < -0.015 && momentum <= -1) || (isPanic && changePct < -0.01)
+      : (isPanic && changePct > -0.045) ||
+        (ob.lastPrice < vwap && momentum <= -1 && changePct > -0.045) ||
+        (changePct < -0.012 && changePct > -0.045) ||
+        indexDrift < -0.02 ||
+        newsBias < -0.2;
 
   if (ob.lastPrice >= ob.limitUp && ob.asks.length === 0 && inv < maxRetailPos) {
     let p = TickSystem.stepDown(ob.limitUp, isFutures);
@@ -1671,7 +1687,7 @@ export async function executeRetailSwarmStrategy(
   }
 
   if (bearMood && canSell) {
-    const takeProb = isPanic ? 0.75 : 0.55;
+    const takeProb = isMomentum ? 0.82 : isPanic ? 0.75 : 0.55;
     if (rng.next() < takeProb) {
       const bestBid = ob.bids[0];
       if (bestBid && bestBid.price >= ob.limitDown) {
@@ -1695,17 +1711,22 @@ export async function executeRetailSwarmStrategy(
   }
 
   if (bullMood && inv < maxRetailPos) {
-    if (rng.next() < 0.55) {
+    // 追高殺低派：漲超過 5% 出手頻率、張數都加倍跟單；抄底派：殺超過 3% 更用力接。
+    const fomoBoost = isMomentum && changePct > 0.05;
+    const deepDipBoost = isDip && changePct <= -0.03;
+    const buyTakeProb = fomoBoost ? 0.92 : deepDipBoost ? 0.82 : 0.55;
+    const sizeMult = fomoBoost ? 2 : 1;
+    if (rng.next() < buyTakeProb) {
       const bestAsk = ob.asks[0];
       if (bestAsk && bestAsk.price <= ob.limitUp) {
-        const qty = Math.min(bestAsk.visibleQuantity, retailMicroTake);
+        const qty = Math.min(bestAsk.visibleQuantity, retailMicroTake * sizeMult);
         await ctx.safeTakeOrder(bot.id, symbol, 'BUY', bestAsk.price, qty, bot.traderTier);
       }
     }
     let bidP = baseBidStart;
     for (let lvl = 1; lvl <= 4; lvl++) {
       if (TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, isFutures)) {
-        const q = lvl <= 2 ? retailQueueQty : 1;
+        const q = (lvl <= 2 ? retailQueueQty : 1) * sizeMult;
         await ctx.placeSplitBookOrders(bot.id, symbol, 'BUY', bidP, q, false, q, bot.traderTier);
       }
       bidP = TickSystem.stepDown(bidP, isFutures);
@@ -1725,8 +1746,16 @@ export async function executeRetailSwarmStrategy(
 
   const activeFireProb = capTier === 'SMALL' ? 0.92 : 0.85;
   if (rng.next() < activeFireProb) {
-    const sellBias = inv > 0 ? 0.54 : 0.46;
-    const wantSell = canSell && rng.next() < sellBias - newsBias * 0.15;
+    // 分派後個性要做出來：抄底派平常偏買、漲上去才賣；追高殺低派殺深了跟著賣。
+    let wantSell: boolean;
+    if (isDip) {
+      wantSell = canSell && inv > 0 && (pnlPct > 0.015 || changePct > 0.02) && rng.next() < 0.45;
+    } else if (isMomentum) {
+      wantSell = canSell && (changePct < -0.02 || (inv > 0 && pnlPct < -0.02));
+    } else {
+      const sellBias = inv > 0 ? 0.54 : 0.46;
+      wantSell = canSell && rng.next() < sellBias - newsBias * 0.15;
+    }
     if (wantSell) {
       const bestBid = ob.bids[0];
       if (bestBid) {
