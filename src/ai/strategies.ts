@@ -354,9 +354,29 @@ async function ctaTake(
   }
 }
 
+function getTwapCap(ctx: StrategyContext, symbol: string, side: 'BUY' | 'SELL'): number {
+  const { market } = ctx;
+  if (market.isFuturesSymbol(symbol)) return 1_996; // 期貨先不動
+  const floatLots = market.getStockValuation(symbol)?.fundamental.floatLots ?? 200_000;
+  const budget = calcTickVolumeBudget(symbol, floatLots, false, 0, 0, 40);
+  let cap = Math.max(1, Math.min(499, Math.round(budget * 4)));
+  const ob = market.getOrderBook(symbol);
+  const pts = market.getIntradayPoints(symbol);
+  const vwap = pts.length > 0 ? pts[pts.length - 1].vwap : ob.lastPrice;
+  const dev = vwap > 0 ? (ob.lastPrice - vwap) / vwap : 0;
+  if (side === 'SELL') {
+    if (dev <= -0.05) return 0;
+    if (dev <= -0.025) cap = Math.max(1, Math.round(cap / 2));
+  } else {
+    if (dev >= 0.05) return 0;
+    if (dev >= 0.025) cap = Math.max(1, Math.round(cap / 2));
+  }
+  return cap;
+}
+
 /**
- * 硬停損出場：吃到對手盤、每筆最多 499 張（台股一張 1000 股），
- * 一輪最多 8 筆；砍不完下一個 tick 會再進來。
+ * 硬停損出場：吃到對手盤、每 tick 依 TWAP 上限丟一筆（最多 499 張）；
+ * cap 為 0 就暫停，砍不完下一個 tick 會再進來。
  */
 async function hardFlatten(
   ctx: StrategyContext,
@@ -365,16 +385,15 @@ async function hardFlatten(
   qty: number
 ): Promise<void> {
   const closeSide = qty > 0 ? 'SELL' : 'BUY';
-  let left = Math.abs(qty);
-  for (let i = 0; i < 8 && left > 0; i++) {
-    const ob = ctx.market.getOrderBook(symbol);
-    const opp = closeSide === 'SELL' ? ob.bids[0] : ob.asks[0];
-    if (!opp || opp.visibleQuantity <= 0) break;
-    const chunk = Math.min(499, left, opp.visibleQuantity);
-    if (chunk <= 0) break;
-    await ctx.safeTakeOrder(bot.id, symbol, closeSide, opp.price, chunk, bot.traderTier);
-    left -= chunk;
-  }
+  const cap = getTwapCap(ctx, symbol, closeSide);
+  if (cap <= 0) return;
+  const left = Math.abs(qty);
+  const ob = ctx.market.getOrderBook(symbol);
+  const opp = closeSide === 'SELL' ? ob.bids[0] : ob.asks[0];
+  if (!opp || opp.visibleQuantity <= 0) return;
+  const chunk = Math.min(499, left, cap, opp.visibleQuantity);
+  if (chunk <= 0) return;
+  await ctx.safeTakeOrder(bot.id, symbol, closeSide, opp.price, chunk, bot.traderTier);
 }
 
 export async function executeCtaTrendFundStrategy(
@@ -473,7 +492,10 @@ export async function executeCtaTrendFundStrategy(
         left -= chunk;
       }
     } else {
-      await ctaTake(ctx, bot, symbol, closeSide, Math.min(Math.abs(qty), 1_996));
+      const cap = getTwapCap(ctx, symbol, closeSide);
+      if (cap <= 0) return;
+      const qtyCap = Math.min(Math.abs(qty), cap);
+      await ctaTake(ctx, bot, symbol, closeSide, qtyCap);
     }
     return;
   }
@@ -1423,14 +1445,22 @@ export async function executeMomentumWhaleStrategy(
             ? 0.14
             : 0.20) * whaleTakeNerf;
     if (rng.next() < activeTakeProb) {
-      const bestBid = ob.bids[0];
-      if (!bestBid && !isFutures && ob.lastPrice <= ob.limitDown) {
-        await ctx.safeTakeOrder(bot.id, symbol, 'SELL', ob.lastPrice, whaleCannonQty, bot.traderTier);
-      }
-      if (bestBid) {
-        const dumpScale = qty > 0 ? 1.25 : 1.0;
-        const execQty = Math.min(bestBid.visibleQuantity, Math.round(whaleCannonQty * dumpScale));
-        await ctx.safeTakeOrder(bot.id, symbol, 'SELL', bestBid.price, execQty, bot.traderTier);
+      const twapCap = getTwapCap(ctx, symbol, 'SELL');
+      if (twapCap > 0) {
+        const bestBid = ob.bids[0];
+        if (!bestBid && !isFutures && ob.lastPrice <= ob.limitDown) {
+          const limitDownQty = Math.min(whaleCannonQty, twapCap);
+          if (limitDownQty > 0) {
+            await ctx.safeTakeOrder(bot.id, symbol, 'SELL', ob.lastPrice, limitDownQty, bot.traderTier);
+          }
+        }
+        if (bestBid) {
+          const dumpScale = qty > 0 ? 1.25 : 1.0;
+          const execQty = Math.min(bestBid.visibleQuantity, Math.round(whaleCannonQty * dumpScale), twapCap);
+          if (execQty > 0) {
+            await ctx.safeTakeOrder(bot.id, symbol, 'SELL', bestBid.price, execQty, bot.traderTier);
+          }
+        }
       }
     } else if (TickSystem.isValidPrice(askAnchor, ob.limitUp, ob.limitDown, isFutures)) {
       await ctx.placeSplitBookOrders(bot.id, symbol, 'SELL', askAnchor, Math.round(whaleWallQty * 1.25), false, whaleWallQty, bot.traderTier);

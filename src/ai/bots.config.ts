@@ -68,7 +68,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     leverage: 3,
     creditLimit: 12_000_000_000,
     aggression: 1.1,
-    holdingWeight: 0.015,
+    holdingWeight: 0.03,
     canLiquidate: true,
     topUpRatio: 0.5,
   },

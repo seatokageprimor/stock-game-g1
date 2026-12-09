@@ -93,6 +93,7 @@ function formatAccountMoney(amountNtd: number): string {
  * Console 除錯介面（2026-12-08 老大要）：在瀏覽器 console 打 G1.assets() 看全場資產。
  * 只讀 market 的公開查詢，不碰撮合／AI 邏輯。開槓桿的帳戶一樣準：
  * 淨值＝現金＋持股市值＋期貨未實現損益，槓桿只會反映在「借貸」與「維持率」。
+ * 現金含空單賣出價金，實際可動用看 freeCash。
  */
 const PARTICIPANT_GROUP_LABEL: Record<string, string> = {
   PLAYER: '玩家',
@@ -108,6 +109,8 @@ interface ConsoleAccountRow {
   名稱: string;
   帳戶: string;
   現金億: number;
+  可用現金億: number;
+  圈存億: number;
   借貸億: number;
   淨值億: number;
   維持率: number | null;
@@ -120,6 +123,8 @@ interface ConsoleGroupRow {
   角色: string;
   帳戶數: number;
   現金億: number;
+  可用現金億: number;
+  圈存億: number;
   借貸億: number;
   淨值億: number;
   已實現億: number;
@@ -165,6 +170,8 @@ function collectConsoleAccounts(): ConsoleAccountRow[] {
       名稱: e.name,
       帳戶: e.id,
       現金億: toYi(st.cash),
+      可用現金億: toYi(st.freeCash),
+      圈存億: toYi(st.cash - st.freeCash),
       借貸億: toYi(st.borrowedAmount),
       淨值億: toYi(st.equity),
       維持率: st.marginRatio,
@@ -202,9 +209,21 @@ function installConsoleApi(): void {
     for (const r of collectConsoleAccounts()) {
       const g =
         agg.get(r.角色) ??
-        ({ 角色: r.角色, 帳戶數: 0, 現金億: 0, 借貸億: 0, 淨值億: 0, 已實現億: 0, 未實現億: 0 } satisfies ConsoleGroupRow);
+        ({
+          角色: r.角色,
+          帳戶數: 0,
+          現金億: 0,
+          可用現金億: 0,
+          圈存億: 0,
+          借貸億: 0,
+          淨值億: 0,
+          已實現億: 0,
+          未實現億: 0,
+        } satisfies ConsoleGroupRow);
       g.帳戶數 += 1;
       g.現金億 += r.現金億;
+      g.可用現金億 += r.可用現金億;
+      g.圈存億 += r.圈存億;
       g.借貸億 += r.借貸億;
       g.淨值億 += r.淨值億;
       g.已實現億 += r.已實現億;
@@ -214,6 +233,8 @@ function installConsoleApi(): void {
     const rows = [...agg.values()].map((g) => ({
       ...g,
       現金億: Math.round(g.現金億 * 100) / 100,
+      可用現金億: Math.round(g.可用現金億 * 100) / 100,
+      圈存億: Math.round(g.圈存億 * 100) / 100,
       借貸億: Math.round(g.借貸億 * 100) / 100,
       淨值億: Math.round(g.淨值億 * 100) / 100,
       已實現億: Math.round(g.已實現億 * 100) / 100,
@@ -235,6 +256,8 @@ function installConsoleApi(): void {
     const summary: Record<string, number | string | null> = {
       帳戶: accountId,
       現金: st.cash,
+      可用現金億: toYi(st.freeCash),
+      圈存億: toYi(st.cash - st.freeCash),
       淨值: st.equity,
       已實現損益: st.realizedPnl,
       未實現損益: unrealized,

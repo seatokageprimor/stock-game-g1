@@ -2268,9 +2268,10 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
         if (!hasLiquidity) continue;
 
-        while (remaining > 0) {
+        let loops = 0;
+        while (remaining > 0 && loops < 40) {
+          loops++;
           const chunk = Math.min(499, remaining);
-          remaining -= chunk;
           const order = ctx.engine.submitOrder({
             accountId: target.accountId,
             side: closeSide,
@@ -2280,7 +2281,8 @@ export class LocalMarketAdapter implements IMarketAdapter {
             traderTier: target.tier,
           });
           forcedOrders.push(order);
-          if (order.filledQuantity < chunk) break;
+          if (order.filledQuantity <= 0) break;
+          remaining -= order.filledQuantity;
         }
 
         if (target.accountId !== this.defaultPlayerId && target.name) {
