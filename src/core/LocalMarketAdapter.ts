@@ -646,7 +646,9 @@ export class LocalMarketAdapter implements IMarketAdapter {
     if (!ctx.isEtf) return ctx.engine.getRefPrice();
 
     const leverage = ctx.etfLeverage ?? 1;
-    const indexQuote = this.getIndexQuote(ctx.etfBenchmarkSymbol ?? INDEX_SYMBOL);
+    // 試撮時 indexLastPoints 不會動（沒有成交），ETF 錨點要跟「當下試撮模擬指數」走，
+    // 否則收盤競價會停在 13:25 的舊價位。
+    const indexQuote = this.getIndexQuote(ctx.etfBenchmarkSymbol ?? INDEX_SYMBOL, true);
     const indexChangePct =
       indexQuote.refPoints > 0
         ? (indexQuote.lastPoints - indexQuote.refPoints) / indexQuote.refPoints
@@ -1170,7 +1172,17 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return this.sectorIndices.has(symbol);
   }
 
-  getIndexQuote(symbol = INDEX_SYMBOL): {
+  /** 是否在集合競價（開盤／收盤試撮）時段。 */
+  isCallAuctionSession(): boolean {
+    const session = this.getGameClock().session;
+    return session === 'PRE_OPEN' || session === 'PRE_CLOSE';
+  }
+
+  /**
+   * `includeSimulated`＝試撮時把 `lastPoints` 換成「依各股試撮模擬價算出的指數」。
+   * 只用於顯示與 ETF 錨點，不動 `indexLastPoints`／K 線。
+   */
+  getIndexQuote(symbol = INDEX_SYMBOL, includeSimulated = false): {
     symbol: string;
     name: string;
     refPoints: number;
@@ -1197,14 +1209,18 @@ export class LocalMarketAdapter implements IMarketAdapter {
       };
     }
 
-    const change = Math.round((this.indexLastPoints - this.indexRefPoints) * 100) / 100;
+    const lastPoints =
+      includeSimulated && this.isCallAuctionSession()
+        ? this.getSimulatedIndexPoints()
+        : this.indexLastPoints;
+    const change = Math.round((lastPoints - this.indexRefPoints) * 100) / 100;
     const changePct =
       this.indexRefPoints > 0 ? Math.round((change / this.indexRefPoints) * 10000) / 100 : 0;
     return {
       symbol: INDEX_SYMBOL,
       name: INDEX_NAME,
       refPoints: this.indexRefPoints,
-      lastPoints: this.indexLastPoints,
+      lastPoints,
       change,
       changePct,
       limitUp: Math.round(this.indexRefPoints * 1.1 * 100) / 100,
@@ -2030,7 +2046,8 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
   getOrderBook(symbol: string, depth = 5): OrderBookSnapshot {
     if (this.isIndexSymbol(symbol)) {
-      const q = this.getIndexQuote(symbol);
+      const auction = this.isCallAuctionSession();
+      const q = this.getIndexQuote(symbol, true);
       return {
         symbol: q.symbol,
         timestamp: this.getSimTimestamp(),
@@ -2041,6 +2058,8 @@ export class LocalMarketAdapter implements IMarketAdapter {
         limitDown: q.limitDown,
         spread: 0,
         midPrice: q.lastPoints,
+        isSimulated: auction,
+        simulatedPrice: auction ? q.lastPoints : undefined,
       };
     }
     return this.requireSymbol(symbol).engine.getOrderBookSnapshot(depth);

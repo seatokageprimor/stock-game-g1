@@ -84,6 +84,30 @@ describe('大盤 ETF 與開局價隨機化', () => {
     expect((error as { code?: string })?.code).toBe('PRICE');
   });
 
+  it('試撮時 ETF 以模擬指數定價：集合競價有模擬價、指數期貨也有', async () => {
+    const market = new LocalMarketAdapter(5_000_000, undefined, undefined, 11);
+    const bot = new MarketMakerBot(market);
+    for (let i = 0; i < 6; i++) {
+      market.stepSimulation(4);
+      await bot.tick();
+    }
+    expect(market.getGameClock().session).toBe('PRE_OPEN');
+
+    const simIdx = market.getSimulatedIndexPoints();
+    expect(market.getOrderBook(INDEX_SYMBOL).simulatedPrice).toBe(simIdx);
+    expect(market.getIndexQuote(INDEX_SYMBOL, true).lastPoints).toBe(simIdx);
+
+    for (const symbol of ['TW50', 'TW3L']) {
+      const ob = market.getOrderBook(symbol);
+      // 有交叉定價單，模擬價就是模擬指數算出的錨點
+      expect(ob.simulatedPrice).toBe(market.getEtfAnchorPrice(symbol));
+      expect(ob.isSimulated).toBe(true);
+    }
+    const futuresBook = market.getOrderBook('IDXF');
+    expect(futuresBook.isSimulated).toBe(true);
+    expect(futuresBook.simulatedPrice).toBeGreaterThan(0);
+  });
+
   it('ETF 錨點＝昨收×(1＋指數漲跌幅×槓桿)，且 ETF 成交不影響指數', async () => {
     const market = new LocalMarketAdapter(5_000_000, undefined, undefined, 77);
     const bot = new MarketMakerBot(market);

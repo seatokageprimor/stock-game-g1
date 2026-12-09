@@ -754,6 +754,7 @@ export async function executeFuturesMarketMakerStrategy(
   }
 
   const clampedAnchor = Math.max(fairValue * 0.905, Math.min(fairValue * 1.095, fairValue));
+  const inAuction = market.isCallAuctionSession();
   const baseTick = TickSystem.getTickSize(fairValue, true);
   const inventoryRatio = Math.max(-1, Math.min(1, mmInventory / Math.max(1, params.maxInventory)));
   const skewOffset = Math.round(inventoryRatio * params.inventorySkewFactor * 5) * baseTick;
@@ -773,6 +774,35 @@ export async function executeFuturesMarketMakerStrategy(
   for (let s = 1; s < params.spreadTicks; s++) {
     bidCursor = TickSystem.stepDown(bidCursor, true);
     askCursor = TickSystem.stepUp(askCursor, true);
+  }
+
+  // 試撮時在錨點放一買一賣同價小單（postOnly 關掉），集合競價才算得出期貨模擬價；
+  // 五檔從錨點上下各一檔開始鋪，避免和自己的交叉單相撞被 postOnly 取消。
+  if (inAuction) {
+    const crossPx = TickSystem.snapPrice(clampedAnchor, true);
+    bidCursor = TickSystem.stepDown(crossPx, true);
+    askCursor = TickSystem.stepUp(crossPx, true);
+    for (const side of ['BUY', 'SELL'] as const) {
+      if (side === 'BUY' && mmInventory >= params.maxInventory) continue;
+      if (side === 'SELL' && mmInventory <= -params.maxInventory) continue;
+      try {
+        const order = await market.placeOrder({
+          accountId: bot.id,
+          symbol,
+          side,
+          type: 'LIMIT',
+          price: crossPx,
+          quantity: 2,
+          traderTier: bot.traderTier,
+          isPostOnly: false,
+        });
+        if (order.status === 'OPEN' || order.status === 'PARTIAL') {
+          ctx.trackPassive(symbol, order.id);
+        }
+      } catch {
+        ctx.recordDiag(symbol, bot.id, 'REJECT_OTHER');
+      }
+    }
   }
 
   const totalLevels = Math.max(10, params.depthLevels);
@@ -826,16 +856,43 @@ async function executePropDealerEtfMarketMaking(
 
   const ob = market.getOrderBook(symbol);
   const tickSize = ob.tickSize ?? 0.1; // ETF 固定 0.1 tick（LocalMarketAdapter.ETF_TICK_SIZE）
+  const session = market.getGameClock().session;
+  const inAuction = session === 'PRE_OPEN' || session === 'PRE_CLOSE';
   const inv = market.getAccountState(bot.id).positions[symbol]?.quantity ?? 0;
   const invRatio = Math.max(-1, Math.min(1, inv / Math.max(1, params.maxInventory)));
 
-  // 庫存偏移：多單過高就把中心往下挪（inventorySkewFactor 0.4 → 最多約 2.4 檔）
-  const skewTicks = Math.round(invRatio * params.inventorySkewFactor * 6);
+  // 庫存偏移：多單過高就把中心往下挪（inventorySkewFactor 0.4 → 最多約 2.4 檔）；
+  // 試撮時不偏移，中心直接咬錨點，避免收盤價被庫存拉歪。
+  const skewTicks = inAuction ? 0 : Math.round(invRatio * params.inventorySkewFactor * 6);
   const center = TickSystem.snapPrice(anchor - skewTicks * tickSize, false, tickSize);
+
+  // 試撮（開盤／收盤競價）：在錨點放一買一賣同價的小單，集合競價才算得出
+  // ETF 的試撮價＝錨點；其餘五檔照鋪。postOnly 一定要關，否則會互相交叉被直接取消。
+  if (inAuction && inv < params.maxInventory && inv > -params.maxInventory) {
+    const crossQty = 2;
+    for (const side of ['BUY', 'SELL'] as const) {
+      try {
+        const order = await market.placeOrder({
+          accountId: bot.id,
+          symbol,
+          side,
+          type: 'LIMIT',
+          price: center,
+          quantity: crossQty,
+          traderTier: bot.traderTier,
+          isPostOnly: false,
+        });
+        if (order.status === 'OPEN' || order.status === 'PARTIAL') {
+          ctx.trackPassive(symbol, order.id);
+        }
+      } catch {
+        ctx.recordDiag(symbol, bot.id, 'REJECT_OTHER');
+      }
+    }
+  }
 
   // 主動對齊：盤中錨點離開現價 2 檔以上時，先用一張限價單吃到錨點附近，
   // 避免「沒人交易 → ETF 卡在昨天價位」；這張單若沒吃完就留著當報價，下個 tick 會清掉。
-  const session = market.getGameClock().session;
   const diffTicks = Math.round((anchor - ob.lastPrice) / tickSize);
   const withinInventoryCap =
     (anchor > ob.lastPrice ? inv < params.maxInventory : inv > -params.maxInventory);

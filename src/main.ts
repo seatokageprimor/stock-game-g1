@@ -1462,7 +1462,8 @@ function boot() {
     const isIndex = market.isIndexSymbol(currentSymbol);
     const isSectorIdx = market.isSectorIndexSymbol(currentSymbol);
     const isFutures = market.isFuturesSymbol(currentSymbol);
-    const mktIdxQuote = market.getIndexQuote(INDEX_SYMBOL);
+    // 試撮時綜合指數顯示「模擬指數」，不然畫面會停在 13:25 的舊點位。
+    const mktIdxQuote = market.getIndexQuote(INDEX_SYMBOL, true);
     const sentiment = market.getMarketSentiment();
     const ob = market.getOrderBook(currentSymbol);
     const refPrice = market.getRefPrice(currentSymbol);
