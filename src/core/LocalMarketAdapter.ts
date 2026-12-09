@@ -409,7 +409,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       totalCapital,
       cloned.leverage,
       Math.round(cloned.creditLimit * cashScale),
-      cloned.strategy === 'MOMENTUM_WHALE' && cloned.group === 'WHALE' ? false : true
+      cloned.group === 'WHALE' ? false : true
     );
 
     if (cloned.holdingWeight && cloned.holdingWeight > 0) {

@@ -348,9 +348,9 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'WHALE',
     traderTier: 'INSTITUTIONAL',
     strategy: 'OVERNIGHT_DAY_TRADER',
-    initialCash: 2_200_000_000,
+    initialCash: 500_000_000,
     leverage: 6,
-    creditLimit: 3_500_000_000,
+    creditLimit: 500_000_000,
     aggression: 1.65,
     holdingWeight: 0,
     sectorBias: {
@@ -369,9 +369,9 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'WHALE',
     traderTier: 'INSTITUTIONAL',
     strategy: 'OVERNIGHT_DAY_TRADER',
-    initialCash: 2_200_000_000,
+    initialCash: 500_000_000,
     leverage: 6,
-    creditLimit: 3_500_000_000,
+    creditLimit: 500_000_000,
     aggression: 1.6,
     holdingWeight: 0,
     sectorBias: {
