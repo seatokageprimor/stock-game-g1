@@ -112,7 +112,9 @@ interface ConsoleAccountRow {
   可用現金億: number;
   圈存億: number;
   借貸億: number;
+  期初淨值億: number;
   淨值億: number;
+  '報酬%': number | null;
   維持率: number | null;
   已實現億: number;
   未實現億: number;
@@ -173,7 +175,12 @@ function collectConsoleAccounts(): ConsoleAccountRow[] {
       可用現金億: toYi(st.freeCash),
       圈存億: toYi(st.cash - st.freeCash),
       借貸億: toYi(st.borrowedAmount),
+      期初淨值億: toYi(st.initialEquity ?? st.equity),
       淨值億: toYi(st.equity),
+      '報酬%':
+        st.initialEquity && st.initialEquity > 0
+          ? Math.round((st.equity / st.initialEquity - 1) * 1000) / 10
+          : null,
       維持率: st.marginRatio,
       已實現億: toYi(st.realizedPnl),
       未實現億: toYi(unrealized),
@@ -258,7 +265,12 @@ function installConsoleApi(): void {
       現金: st.cash,
       可用現金億: toYi(st.freeCash),
       圈存億: toYi(st.cash - st.freeCash),
+      期初淨值: st.initialEquity ?? st.equity,
       淨值: st.equity,
+      '報酬%':
+        st.initialEquity && st.initialEquity > 0
+          ? Math.round((st.equity / st.initialEquity - 1) * 1000) / 10
+          : null,
       已實現損益: st.realizedPnl,
       未實現損益: unrealized,
       槓桿倍數: st.leverage,

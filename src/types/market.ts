@@ -253,6 +253,7 @@ export interface AccountState {
   cash: number;
   freeCash: number;
   equity: number;
+  initialEquity?: number;
   realizedPnl: number;
   positions: Record<string, Position>;
   leverage: number;

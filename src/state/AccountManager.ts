@@ -787,6 +787,7 @@ export class AccountManager {
       cash: Math.round(acc.cash),
       freeCash: Math.round(freeCash),
       equity: Math.round(equity),
+      initialEquity: Math.round(acc.initialCash),
       realizedPnl: Math.round(acc.realizedPnl),
       positions: positionsView,
       leverage: acc.leverage,
