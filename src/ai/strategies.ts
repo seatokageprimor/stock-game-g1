@@ -1053,6 +1053,26 @@ export async function executeValueInstitutionStrategy(
   }
 }
 
+/**
+ * 主力／對沖基金的單股部位上限（張）。派發底倉與策略本身共用同一條公式，
+ * 才不會出現「開局底倉超過上限、一開盤就被迫倒貨」的狀況（老大 12-09 定）。
+ */
+export function getMomentumWhaleMaxLots(
+  market: LocalMarketAdapter,
+  bot: BotProfile,
+  symbol: string,
+  floatLots: number
+): number {
+  const isFutures = market.isFuturesSymbol(symbol);
+  const capTier = market.getStockCapTier(symbol);
+  const capWeight = getCapTierParticipation(capTier, bot.group, bot.id, isFutures);
+  const sectorMult = getSectorMultiplier(market, symbol, bot);
+  const scale = bot.aggression * sectorMult * capWeight;
+  return isFutures
+    ? Math.max(250, Math.round(1_200 * scale))
+    : Math.max(200, Math.min(45_000, Math.round(floatLots * 0.12 * scale)));
+}
+
 export async function executeMomentumWhaleStrategy(
   ctx: StrategyContext,
   bot: BotProfile,
@@ -1165,9 +1185,7 @@ export async function executeMomentumWhaleStrategy(
   // 老大 12-09 定：主力大戶 A/B 稍微削弱（單量 -12%、主動出手頻率 -10%），一點點就好。
   const whaleSizeNerf = !isFutures && bot.group === 'WHALE' ? 0.88 : 1.0;
   const whaleTakeNerf = !isFutures && bot.group === 'WHALE' ? 0.9 : 1.0;
-  const maxWhalePos = isFutures
-    ? Math.max(250, Math.round(1_200 * scale))
-    : Math.max(200, Math.min(45_000, Math.round(floatLots * 0.12 * scale)));
+  const maxWhalePos = getMomentumWhaleMaxLots(market, bot, symbol, floatLots);
 
   const isLowBuyingPower = acc.buyingPower < 80_000_000;
   const isAtPositionCap = Math.abs(qty) >= maxWhalePos;

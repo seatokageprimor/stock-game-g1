@@ -27,6 +27,7 @@ import type {
 } from '../types/market';
 import type { EcosystemSnapshotState } from '../ai/MarketMakerBot';
 import { DEFAULT_BOT_PROFILES, type BotProfile } from '../ai/bots.config';
+import { getMomentumWhaleMaxLots } from '../ai/strategies';
 import {
   DEFAULT_STOCKS,
   FUTURES_MAINT_RATIO_OF_INIT,
@@ -458,7 +459,11 @@ export class LocalMarketAdapter implements IMarketAdapter {
           ? LocalMarketAdapter.MAX_INITIAL_FLOAT_RATIO / totalRawRatio
           : 1.0;
 
-      const targetLots = Math.max(1, Math.round(ctx.fundamental.floatLots * botRatio * normScale));
+      let targetLots = Math.max(1, Math.round(ctx.fundamental.floatLots * botRatio * normScale));
+      if (bot.strategy === 'MOMENTUM_WHALE') {
+        const capLots = getMomentumWhaleMaxLots(this, bot, ctx.symbol, ctx.fundamental.floatLots);
+        targetLots = Math.min(targetLots, Math.max(1, Math.floor(capLots * 0.9)));
+      }
       this.accountManager.grantInitialPosition(bot.id, ctx.symbol, targetLots, refPrice);
     }
   }
@@ -483,7 +488,11 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
     for (const { bot, ratio } of ratios) {
       if (ratio <= 0) continue;
-      const targetLots = Math.max(1, Math.round(ctx.fundamental.floatLots * ratio * normScale));
+      let targetLots = Math.max(1, Math.round(ctx.fundamental.floatLots * ratio * normScale));
+      if (bot.strategy === 'MOMENTUM_WHALE') {
+        const capLots = getMomentumWhaleMaxLots(this, bot, ctx.symbol, ctx.fundamental.floatLots);
+        targetLots = Math.min(targetLots, Math.max(1, Math.floor(capLots * 0.9)));
+      }
       this.accountManager.grantInitialPosition(bot.id, ctx.symbol, targetLots, refPrice);
     }
   }
