@@ -6,7 +6,9 @@ import type { BotProfile } from './bots.config';
 import {
   executeActiveEtfFundStrategy,
   executeCtaTrendFundStrategy,
+  executeForeignTechFearStrategy,
   executeFuturesMarketMakerStrategy,
+  executeGeminiAlphaQuantStrategy,
   executeIndexPairArbStrategy,
   executeMomentumWhaleStrategy,
   executeOvernightDayTraderStrategy,
@@ -15,15 +17,18 @@ import {
   executeRetailMobStrategy,
   executeRetailSwarmStrategy,
   executeValueInstitutionStrategy,
+  getMomentumWhaleMaxLots,
+  computeSupportResistanceLevels,
   type DiagReason,
+  type DipBuyState,
   type StrategyContext,
+  type SupportResistanceLevels,
   type WhalePhase,
   type WhaleState,
 } from './strategies';
 
 export type { DiagReason, WhalePhase, WhaleState } from './strategies';
 
-/** 本土自營商：ETF 造市與台指期避險都由這個帳戶負責。 */
 const DEALER_ACCOUNT_ID = 'prop_dealer_1';
 
 export interface LevelHealthState {
@@ -44,22 +49,29 @@ export interface EcosystemSnapshotState {
   levelHealth?: Record<string, LevelHealthState>;
   passiveOrderIds?: Record<string, string[]>;
   passiveBookBySymbol?: Record<string, Record<string, PassiveContribution>>;
+  dayOpenGapShift?: Record<string, { day: number; pct: number }>;
 }
 
 export class MarketMakerBot {
   private market: LocalMarketAdapter;
   private passiveOrderIds = new Map<string, string[]>();
+  private restingPassiveQtyBySymbol = new Map<string, Map<string, number>>();
+  private lastSessionBySymbol = new Map<string, string>();
   private tickLevelAllocated = new Map<string, number>();
   private passiveBookBySymbol = new Map<string, Map<string, PassiveContribution>>();
   private whalesBySymbol = new Map<string, WhaleState[]>();
   private instFairValues = new Map<string, number>();
   private rollingHighs = new Map<string, number>();
   private levelHealth = new Map<string, LevelHealthState>();
+  private dipBuyState = new Map<string, DipBuyState>();
+  private limitLockCountByDay = new Map<string, { day: number; count: number }>();
+  private tickHigh20Cache = new Map<string, number>();
+  private tickMaCache = new Map<string, SupportResistanceLevels>();
+  private dayOpenGapShift = new Map<string, { day: number; pct: number }>();
   private strategyCtx: StrategyContext;
 
   diagnosticsEnabled = false;
   private diagCounts = new Map<string, number>();
-  /** 金融海嘯每天只擲一次骰子（0.5%）。 */
   private crisisRolledDay = 0;
 
   constructor(market: LocalMarketAdapter) {
@@ -74,20 +86,39 @@ export class MarketMakerBot {
         this.safeTakeOrder(accId, sym, side, price, qty, tier),
       getWhaleState: (sym, bot) => this.getOrCreateWhaleState(sym, bot),
       getDrawdownFromHigh: (sym, currentPrice) => this.getDrawdownFromHigh(sym, currentPrice),
+      getSupportResistanceLevels: (sym) => this.getSupportResistanceLevels(sym),
+      getDipBuyState: (accId, sym, day) => this.getOrResetDipBuyState(accId, sym, day),
+      canOpenWhaleSymbol: (botId, sym, newsBias) => this.canOpenWhaleSymbol(botId, sym, newsBias),
       recordDiag: (sym, botId, reason) => this.recordDiag(sym, botId, reason),
     };
   }
 
+  private getSupportResistanceLevels(symbol: string): SupportResistanceLevels {
+    let cached = this.tickMaCache.get(symbol);
+    if (!cached) {
+      cached = computeSupportResistanceLevels(this.market, symbol);
+      this.tickMaCache.set(symbol, cached);
+    }
+    return cached;
+  }
+
   private getDrawdownFromHigh(symbol: string, currentPrice: number): number {
     if (this.market.isFuturesSymbol(symbol) || currentPrice <= 0) return 0;
-    const prevHigh = this.rollingHighs.get(symbol) ?? currentPrice;
-    if (currentPrice >= prevHigh) {
-      this.rollingHighs.set(symbol, currentPrice);
-      return 0;
+    let recentHigh = this.tickHigh20Cache.get(symbol);
+    if (recentHigh === undefined) {
+      const candles = this.market.getCandles(symbol, 20, '1D');
+      recentHigh = currentPrice;
+      for (let i = 0; i < candles.length; i++) {
+        if (candles[i].high > recentHigh) {
+          recentHigh = candles[i].high;
+        }
+      }
+      this.tickHigh20Cache.set(symbol, recentHigh);
+    } else if (currentPrice > recentHigh) {
+      recentHigh = currentPrice;
+      this.tickHigh20Cache.set(symbol, recentHigh);
     }
-    const decayedHigh = Math.max(currentPrice, prevHigh * 0.99997);
-    this.rollingHighs.set(symbol, decayedHigh);
-    return (decayedHigh - currentPrice) / decayedHigh;
+    return recentHigh > 0 ? Math.max(0, (recentHigh - currentPrice) / recentHigh) : 0;
   }
 
   private recordDiag(symbol: string, botId: string, reason: DiagReason): void {
@@ -118,6 +149,107 @@ export class MarketMakerBot {
 
   resetDiagnostics(): void {
     this.diagCounts.clear();
+  }
+
+  getWhaleStatesSnapshot(): Array<{
+    symbol: string;
+    accountId: string;
+    phase: WhalePhase;
+    ticksLeft: number;
+    targetLots?: number;
+    dumpStage?: 'EARLY' | 'LATE';
+    cooldownUntilDay?: number;
+    qty: number;
+  }> {
+    const rows: Array<{
+      symbol: string;
+      accountId: string;
+      phase: WhalePhase;
+      ticksLeft: number;
+      targetLots?: number;
+      dumpStage?: 'EARLY' | 'LATE';
+      cooldownUntilDay?: number;
+      qty: number;
+    }> = [];
+    for (const [symbol, list] of this.whalesBySymbol.entries()) {
+      for (const w of list) {
+        const qty = this.market.getAccountState(w.accountId).positions[symbol]?.quantity ?? 0;
+        rows.push({
+          symbol,
+          accountId: w.accountId,
+          phase: w.phase,
+          ticksLeft: w.ticksLeft,
+          targetLots: w.targetLots,
+          dumpStage: w.dumpStage,
+          cooldownUntilDay: w.cooldownUntilDay,
+          qty,
+        });
+      }
+    }
+    return rows;
+  }
+
+  private canOpenWhaleSymbol(botId: string, symbol: string, newsBias: number): boolean {
+    if (this.market.isFuturesSymbol(symbol) || this.market.isEtfSymbol(symbol)) return true;
+
+    const acc = this.market.getAccountState(botId);
+    const currentQty = acc.positions[symbol]?.quantity ?? 0;
+    if (currentQty !== 0) return true;
+
+    // 1) 專注檔數上限：每隻主力／對沖基金最多同時操作 5 檔（有持倉或正在吸籌／拉抬／放空）
+    let activeCount = 0;
+    for (const [sym, pos] of Object.entries(acc.positions)) {
+      if (this.market.isFuturesSymbol(sym) || this.market.isEtfSymbol(sym)) continue;
+      if (pos.quantity !== 0) {
+        activeCount += 1;
+      }
+    }
+    if (activeCount < 5) {
+      for (const [sym, list] of this.whalesBySymbol.entries()) {
+        if ((acc.positions[sym]?.quantity ?? 0) !== 0) continue;
+        const st = list.find((w) => w.accountId === botId);
+        if (st && (st.phase === 'ACCUMULATE' || st.phase === 'PUMP' || (st.phase === 'DUMP' && (st.targetLots ?? 0) < 0))) {
+          activeCount += 1;
+        }
+      }
+    }
+    if (activeCount >= 5) return false;
+
+    // 2) 防擁擠：權值不限；中型同群組限 3 家；小型同群組限 2 家（強烈新聞催化例外）
+    const capTier = this.market.getStockCapTier(symbol);
+    if (capTier !== 'LARGE' && Math.abs(newsBias) <= 0.45) {
+      const targetGroup = this.market.getBotProfiles().find((b) => b.id === botId)?.group;
+      const whaleBots = this.market
+        .getBotProfiles()
+        .filter((b) => b.strategy === 'MOMENTUM_WHALE' && (!targetGroup || b.group === targetGroup));
+      let othersActive = 0;
+      const list = this.whalesBySymbol.get(symbol) ?? [];
+      for (const b of whaleBots) {
+        if (b.id === botId) continue;
+        const oQty = this.market.getAccountState(b.id).positions[symbol]?.quantity ?? 0;
+        const oState = list.find((w) => w.accountId === b.id);
+        if (
+          oQty !== 0 ||
+          (oState && (oState.phase === 'ACCUMULATE' || oState.phase === 'PUMP'))
+        ) {
+          othersActive += 1;
+        }
+      }
+      const maxSameGroup = capTier === 'MID' ? 3 : 2;
+      if (othersActive >= maxSameGroup) return false;
+    }
+
+    return true;
+  }
+
+  private getOrResetDipBuyState(accountId: string, symbol: string, day: number): DipBuyState {
+    const key = `${accountId}|${symbol}`;
+    let st = this.dipBuyState.get(key);
+    if (!st || st.day !== day) {
+      st = { day, attempts: 0, cooldown: 0 };
+      this.dipBuyState.set(key, st);
+    }
+    return st;
   }
 
   private getBaseLevelHealth(symbol: string): number {
@@ -172,29 +304,41 @@ export class MarketMakerBot {
     let state = list.find((w) => w.accountId === bot.id);
     if (!state) {
       const rng = this.market.rng;
+      const initQty = this.market.getAccountState(bot.id).positions[symbol]?.quantity ?? 0;
+      const isFutures = this.market.isFuturesSymbol(symbol);
+      const floatLots = isFutures
+        ? 500_000
+        : (this.market.getStockValuation(symbol)?.fundamental.floatLots ?? 200_000);
+      const maxWhalePos = getMomentumWhaleMaxLots(this.market, bot, symbol, floatLots);
+
       let initPhase: WhalePhase = 'ACCUMULATE';
       let initBias = 0.2;
+      let initTargetLots: number | undefined;
+      let initDumpStage: 'EARLY' | 'LATE' | undefined;
+      let initDumpStartQty: number | undefined;
+
       if (bot.strategy === 'OVERNIGHT_DAY_TRADER') {
         initPhase = 'ACCUMULATE';
         initBias = 0.75;
       } else if (bot.id.includes('2')) {
         initPhase = 'ACCUMULATE';
         initBias = -0.85;
-      } else if (bot.id === 'macro_hedge_fund') {
-        initPhase = rng.next() < 0.55 ? 'PUMP' : 'ACCUMULATE';
-        initBias = 0.7;
-      } else if (bot.id === 'tech_momentum_hf') {
-        initPhase = 'PUMP';
-        initBias = 0.85;
-      } else if (bot.id === 'event_arb_hf') {
-        initPhase = rng.next() < 0.75 ? 'ACCUMULATE' : 'PUMP';
-        initBias = (rng.next() - 0.45) * 1.1;
+      } else if (bot.strategy === 'MOMENTUM_WHALE' && bot.group === 'FOREIGN') {
+        if (initQty >= maxWhalePos * 0.7) {
+          initPhase = 'DUMP';
+          initBias = -0.7;
+          initTargetLots = 0;
+          initDumpStage = 'EARLY';
+          initDumpStartQty = initQty;
+        } else {
+          initPhase = 'ACCUMULATE';
+          initBias = bot.id === 'event_arb_hf' ? (rng.next() - 0.45) * 1.1 : 0.7;
+        }
       } else {
         initPhase = rng.next() < 0.65 ? 'ACCUMULATE' : 'PUMP';
         initBias = 0.65;
       }
 
-      const initQty = this.market.getAccountState(bot.id).positions[symbol]?.quantity ?? 0;
       state = {
         accountId: bot.id,
         phase: initPhase,
@@ -205,6 +349,9 @@ export class MarketMakerBot {
         standDownToday: false,
         standDownPrice: 0,
         overnightDumpTarget: bot.strategy === 'OVERNIGHT_DAY_TRADER' && initQty > 0 ? initQty : 0,
+        targetLots: initTargetLots,
+        dumpStage: initDumpStage,
+        dumpStartQty: initDumpStartQty,
       };
       list.push(state);
     }
@@ -240,7 +387,11 @@ export class MarketMakerBot {
       }
       passiveBookBySymbol[sym] = rec;
     }
-    return { whales, instFairValues, rollingHighs, levelHealth, passiveOrderIds, passiveBookBySymbol };
+    const dayOpenGapShift: Record<string, { day: number; pct: number }> = {};
+    for (const [sym, entry] of this.dayOpenGapShift.entries()) {
+      dayOpenGapShift[sym] = { ...entry };
+    }
+    return { whales, instFairValues, rollingHighs, levelHealth, passiveOrderIds, passiveBookBySymbol, dayOpenGapShift };
   }
 
   importPhases(saved?: EcosystemSnapshotState): void {
@@ -294,6 +445,14 @@ export class MarketMakerBot {
         this.passiveBookBySymbol.set(sym, symMap);
       }
     }
+    if (saved?.dayOpenGapShift) {
+      this.dayOpenGapShift.clear();
+      for (const [sym, entry] of Object.entries(saved.dayOpenGapShift)) {
+        if (entry && Number.isFinite(entry.day) && Number.isFinite(entry.pct)) {
+          this.dayOpenGapShift.set(sym, { day: entry.day, pct: entry.pct });
+        }
+      }
+    }
   }
 
   private getInstFairValue(symbol: string, refPrice: number, ob: ReturnType<LocalMarketAdapter['getOrderBook']>): number {
@@ -341,7 +500,6 @@ export class MarketMakerBot {
     return fv;
   }
 
-  /** 金融海嘯：所有主力／對沖基金立刻轉 DUMP（不看 phase、不看冷卻）。 */
   panicWhales(): void {
     const bots = this.market.getBotProfiles().filter((b) => b.strategy === 'MOMENTUM_WHALE');
     for (const { symbol } of this.market.getRegisteredSymbols()) {
@@ -361,7 +519,6 @@ export class MarketMakerBot {
     const session = this.market.getGameClock().session;
     if (session === 'CLOSED') return;
 
-    // 老大 12-09 定：金融海嘯從只有 console 指令，改成每天 0.5% 隨機觸發。
     const tradingDay = this.market.getGameClock().tradingDay;
     if (this.crisisRolledDay !== tradingDay) {
       this.crisisRolledDay = tradingDay;
@@ -389,7 +546,6 @@ export class MarketMakerBot {
     }
 
     if (session === 'TRADING') {
-      await this.rebalanceForeignHfHedges();
       await this.rebalanceDealerEtfHedge();
       for (const bot of bots) {
         if (bot.strategy === 'INDEX_PAIR_ARB') {
@@ -399,76 +555,6 @@ export class MarketMakerBot {
     }
   }
 
-  /**
-   * 對沖基金避險（老大 12-09 定）：外資 MOMENTUM_WHALE 的現貨淨曝險，
-   * 用反向台指期避掉 60%。只避大方向、不看單筆，被動掛單成交也算在內。
-   * 目標口數 = -現貨淨曝險 × 60% ÷（IDXF 點數 × 100），上限 8,000 口；
-   * 差 3%（或 5 口）以上才補單，避免每 tick 追價；保證金吃緊時先不補。
-   */
-  private async rebalanceForeignHfHedges(): Promise<void> {
-    const hfs = this.market
-      .getBotProfiles()
-      .filter((b) => b.strategy === 'MOMENTUM_WHALE' && b.group === 'FOREIGN');
-    if (hfs.length === 0) return;
-
-    const futOb = this.market.getOrderBook(FUTURES_SYMBOL);
-    if (futOb.lastPrice <= 0) return;
-    const symbols = this.market.getRegisteredSymbols().filter((s) => !s.isFutures);
-
-    for (const bot of hfs) {
-      const state = this.market.getAccountState(bot.id);
-
-      // 保證金已經很緊就先別補，避免跟斷頭保護互相打架。
-      const futPos = state.positions[FUTURES_SYMBOL];
-      if (futPos && futPos.initialMargin && futPos.initialMargin > 0) {
-        const remaining = futPos.initialMargin + futPos.unrealizedPnl;
-        if (remaining < futPos.initialMargin * 0.6) continue;
-      }
-
-      let exposure = 0;
-      for (const inst of symbols) {
-        const qty = state.positions[inst.symbol]?.quantity ?? 0;
-        if (qty === 0) continue;
-        const ob = this.market.getOrderBook(inst.symbol);
-        if (ob.lastPrice <= 0) continue;
-        const beta = Math.max(0.6, Math.min(1.6, this.market.getSymbolBeta(inst.symbol)));
-        exposure += qty * 1000 * ob.lastPrice * beta;
-      }
-
-      const rawTarget = -Math.round((exposure * 0.6) / (futOb.lastPrice * FUTURES_MULTIPLIER));
-      const target = Math.max(-8_000, Math.min(8_000, rawTarget));
-      const current = state.positions[FUTURES_SYMBOL]?.quantity ?? 0;
-      const delta = target - current;
-      const deadband = Math.max(5, Math.round(Math.abs(target) * 0.03));
-      if (Math.abs(delta) < deadband) continue;
-
-      let remaining = Math.min(499, Math.abs(delta));
-      const side: 'BUY' | 'SELL' = delta > 0 ? 'BUY' : 'SELL';
-      while (remaining > 0) {
-        const chunk = Math.min(499, remaining);
-        try {
-          await this.market.placeOrder({
-            accountId: bot.id,
-            symbol: FUTURES_SYMBOL,
-            side,
-            type: 'MARKET',
-            quantity: chunk,
-            traderTier: bot.traderTier,
-          });
-          remaining -= chunk;
-        } catch (err) {
-          this.recordRejectError(FUTURES_SYMBOL, bot.id, err);
-          break;
-        }
-      }
-    }
-  }
-
-  /**
-   * 自營商 ETF 庫存避險（老大 12-09 定）：
-   * 等效大盤曝險 = 張數 × 現價 × 槓桿 × 1000，用反向台指期壓回 0。
-   * 目標口數上限 ±5,000，差 3 口或 5% 才補單；保證金吃緊時先不補。
-   */
   private async rebalanceDealerEtfHedge(): Promise<void> {
     const etfSymbols = this.market.getRegisteredSymbols().filter((s) => s.isEtf);
     if (etfSymbols.length === 0) return;
@@ -495,7 +581,6 @@ export class MarketMakerBot {
     const deadband = Math.max(3, Math.round(Math.abs(target) * 0.05));
     if (Math.abs(delta) < deadband) return;
 
-    // 保證金已經很緊就先別補，避免跟斷頭保護互相打架。
     if (futPos?.initialMargin && futPos.initialMargin > 0) {
       const remaining = futPos.initialMargin + futPos.unrealizedPnl;
       if (remaining < futPos.initialMargin * 0.6) return;
@@ -533,6 +618,10 @@ export class MarketMakerBot {
 
     await this.clearPassiveOrders(symbol);
     this.passiveBookBySymbol.delete(symbol);
+    this.restingPassiveQtyBySymbol.delete(symbol);
+    this.tickHigh20Cache.delete(symbol);
+    this.tickMaCache.delete(symbol);
+    this.lastSessionBySymbol.set(symbol, session);
 
     const rng = this.market.rng;
     const isFutures = this.market.isFuturesSymbol(symbol);
@@ -567,11 +656,23 @@ export class MarketMakerBot {
           await executeActiveEtfFundStrategy(this.strategyCtx, pBot, symbol, refPrice, newsBias, liqScale, floatLots);
         } else if (pBot.strategy === 'OVERNIGHT_DAY_TRADER') {
           await executeOvernightDayTraderStrategy(this.strategyCtx, pBot, symbol, refPrice, newsBias, floatLots);
+        } else if (pBot.strategy === 'RETAIL_MOB') {
+          await executeRetailMobStrategy(this.strategyCtx, pBot, symbol, liqScale, floatLots);
+        } else if (pBot.strategy === 'FOREIGN_TECH_FEAR') {
+          await executeForeignTechFearStrategy(
+            this.strategyCtx,
+            pBot,
+            symbol,
+            refPrice,
+            refPrice,
+            this.market.getRecentTrades(symbol, 15),
+            liqScale,
+            floatLots
+          );
         }
       }
     }
 
-    // 集合競價（開盤／收盤試撮）也讓 CTA 能停損、減碼：auctionMode 只准出不准進。
     for (const ctaBot of bots) {
       if (ctaBot.strategy !== 'CTA_TREND_FUND') continue;
       const pts = this.market.getIntradayPoints(symbol);
@@ -592,32 +693,44 @@ export class MarketMakerBot {
     const valueBots = bots.filter((b) => b.strategy === 'VALUE_INSTITUTION' && !isFutures);
     const instMax = this.market.getInstMaxLots(symbol);
     const shift = fairValue * (newsBias * 0.015 + regimeBias * 0.01);
-    // 收盤試撮更貼最後成交價（老大 12-08 定）：0.85 / 0.15，減少收盤被合理價拉走的滑動。
-    const anchorWeight = !isFutures && session === 'PRE_CLOSE' ? 0.85 : 0.7;
+
+    let openGapPct = 0;
+    if (session === 'PRE_OPEN') {
+      const tradingDay = this.market.getGameClock().tradingDay;
+      let gapEntry = this.dayOpenGapShift.get(symbol);
+      if (!gapEntry || gapEntry.day !== tradingDay) {
+        const maxGap = capTier === 'LARGE' ? 0.009 : capTier === 'MID' ? 0.014 : 0.018;
+        gapEntry = { day: tradingDay, pct: (rng.next() * 2 - 1) * maxGap };
+        this.dayOpenGapShift.set(symbol, gapEntry);
+      }
+      openGapPct = gapEntry.pct;
+    }
+
+    // 開盤試撮基準價採 90% 昨收＋10% 基本面（再加每日依市值分級微調之開盤亂數偏移）；收盤試撮直接錨定 13:00 最後成交價
+    const anchorWeight = isFutures ? 0.85 : session === 'PRE_OPEN' ? 0.90 : 1.0;
+    const rawAnchor = (anchor * anchorWeight + (fairValue + shift) * (1 - anchorWeight)) * (1 + openGapPct);
     const auctionAnchor = TickSystem.snapPrice(
       Math.max(
         ob.limitDown,
-        Math.min(ob.limitUp, anchor * anchorWeight + (fairValue + shift) * (1 - anchorWeight))
+        Math.min(ob.limitUp, rawAnchor)
       ),
       isFutures
     );
     const tierBaseQty = isFutures
-      ? 12
-      : Math.max(8, Math.min(720, Math.round(instMax * 0.0048 * Math.sqrt(liqScale))));
+      ? 7
+      : Math.max(5, Math.min(900, Math.round(instMax * 0.0032 * Math.sqrt(liqScale))));
 
     for (const vBot of valueBots) {
-      if (capTier === 'SMALL') {
-        this.recordDiag(symbol, vBot.id, 'SKIP_CAP_TIER');
-        continue;
-      }
       const tierWeight =
-        capTier === 'LARGE'
-          ? vBot.group === 'FOREIGN'
-            ? 1.25
-            : 0.35
-          : vBot.group === 'TRUST'
-            ? 1.35
-            : 0.45;
+        capTier === 'SMALL'
+          ? 0.25
+          : capTier === 'LARGE'
+            ? vBot.group === 'FOREIGN'
+              ? 1.25
+              : 0.35
+            : vBot.group === 'TRUST'
+              ? 1.35
+              : 0.45;
 
       const instInv = this.market.getAccountState(vBot.id).positions[symbol]?.quantity ?? 0;
       if (instInv >= instMax) this.recordDiag(symbol, vBot.id, 'SKIP_POSITION_CAP');
@@ -625,8 +738,9 @@ export class MarketMakerBot {
 
       let bidP = auctionAnchor;
       let askP = auctionAnchor;
+      const wallWeight = session === 'PRE_OPEN' ? 0.54 : 0.45;
       for (let lvl = 1; lvl <= 5; lvl++) {
-        const levelQty = Math.max(2, Math.round(tierBaseQty * lvl * vBot.aggression * tierWeight));
+        const levelQty = Math.max(2, Math.round(tierBaseQty * lvl * vBot.aggression * tierWeight * wallWeight));
         if (TickSystem.isValidPrice(bidP, ob.limitUp, ob.limitDown, isFutures) && instInv < instMax) {
           await this.placeSplitBookOrders(vBot.id, symbol, 'BUY', bidP, levelQty, false, Math.max(5, Math.round(tierBaseQty * 0.25)), vBot.traderTier, false);
         }
@@ -640,26 +754,38 @@ export class MarketMakerBot {
 
     const whaleBots = bots.filter((b) => b.strategy === 'MOMENTUM_WHALE');
     const retailBot = bots.find((b) => b.strategy === 'RETAIL_SWARM');
-    // 老大 12-09 定：開盤競價不讓大戶／對沖基金掛單倒貨（會累積成開盤大賣壓），
-    // 只讓它們在收盤競價參與；盤中要賣是 09:30 之後的事。
-    if (session === 'PRE_CLOSE' && whaleBots.length > 0 && retailBot) {
-      const chosenWhale = whaleBots[Math.floor(rng.next() * whaleBots.length)];
-      const counterBot = isFutures
-        ? (whaleBots.find((b) => b.id !== chosenWhale.id) ?? retailBot)
-        : retailBot;
+
+    // 放行對沖基金與主力大戶於開盤與收盤集合競價均能掛單定價，但方向須符合其目前階段（吸籌/拉抬不掛賣）
+    if ((session === 'PRE_OPEN' || session === 'PRE_CLOSE') && whaleBots.length > 0 && retailBot) {
       const bullThreshold = 0.5 - (newsBias + regimeBias) * 0.22;
       const isBullishBias = rng.next() > bullThreshold;
+      const eligibleWhales = whaleBots.filter((b) => {
+        const bQty = this.market.getAccountState(b.id).positions[symbol]?.quantity ?? 0;
+        if (bQty === 0 && !this.canOpenWhaleSymbol(b.id, symbol, newsBias)) return false;
+        const st = this.getOrCreateWhaleState(symbol, b);
+        if (isBullishBias) {
+          return st.phase === 'ACCUMULATE' || st.phase === 'PUMP' || st.phase === 'COVER';
+        }
+        return st.phase === 'DUMP';
+      });
+      const chosenWhale =
+        eligibleWhales.length > 0
+          ? eligibleWhales[Math.floor(rng.next() * eligibleWhales.length)]
+          : null;
+      const counterBot = isFutures
+        ? (whaleBots.find((b) => chosenWhale && b.id !== chosenWhale.id) ?? retailBot)
+        : retailBot;
       const baseTick = TickSystem.getTickSize(auctionAnchor, isFutures);
-      const offsetTicks = Math.floor(rng.next() * 5) - 2 + Math.round((newsBias + regimeBias) * 2);
+      const offsetTicks = Math.floor(rng.next() * 3) - 1 + Math.round((newsBias + regimeBias) * 1.5);
       const crossPrice = TickSystem.snapPrice(
         Math.max(ob.limitDown, Math.min(ob.limitUp, auctionAnchor + offsetTicks * baseTick)),
         isFutures
       );
 
-      if (TickSystem.isValidPrice(crossPrice, ob.limitUp, ob.limitDown, isFutures)) {
+      if (chosenWhale && TickSystem.isValidPrice(crossPrice, ob.limitUp, ob.limitDown, isFutures)) {
         const crossQty = isFutures
           ? 4 + Math.floor(rng.next() * 8)
-          : Math.max(6, Math.round(tierBaseQty * 0.4));
+          : Math.max(6, Math.round(tierBaseQty * 0.45));
         try {
           const o1 = await this.market.placeOrder({
             accountId: chosenWhale.id,
@@ -692,6 +818,77 @@ export class MarketMakerBot {
           this.recordRejectError(symbol, counterBot.id, err);
         }
       }
+
+      // 讓其餘主力／對沖基金（依各自階段想買或想賣的部位分散部分到開收盤試撮）與散戶兩派積極參與定價
+      if (!isFutures) {
+        const isEtf = this.market.isEtfSymbol(symbol);
+        if (!isEtf) {
+          for (const wBot of whaleBots) {
+            if (chosenWhale && wBot.id === chosenWhale.id) continue;
+            const wAcc = this.market.getAccountState(wBot.id);
+            const wQty = wAcc.positions[symbol]?.quantity ?? 0;
+            if (wQty === 0 && !this.canOpenWhaleSymbol(wBot.id, symbol, newsBias)) continue;
+            const st = this.getOrCreateWhaleState(symbol, wBot);
+            if (st.phase === 'COOLDOWN') continue;
+            const wSide: 'BUY' | 'SELL' = st.phase === 'DUMP' ? 'SELL' : 'BUY';
+            const isAggressivePhase = st.phase === 'PUMP' || (st.phase === 'DUMP' && st.dumpStage === 'LATE');
+            const isForeignAccumOrEarly =
+              wBot.group === 'FOREIGN' &&
+              (st.phase === 'ACCUMULATE' || (st.phase === 'DUMP' && st.dumpStage !== 'LATE'));
+            const whaleMult = isForeignAccumOrEarly ? 1.15 : isAggressivePhase ? 0.45 : 0.40;
+            const whaleCap = isForeignAccumOrEarly ? 1_200 : 499;
+            const whaleAuctionQty = Math.min(
+              whaleCap,
+              Math.max(4, Math.round(tierBaseQty * whaleMult))
+            );
+
+            let maxAvail = whaleAuctionQty;
+            if (wSide === 'SELL') {
+              const borrowAvail = this.market.getStockBorrowStatus(symbol).availableBorrowLots;
+              maxAvail = Math.max(0, wQty) + borrowAvail;
+            } else if (st.phase === 'COVER') {
+              maxAvail = Math.max(0, -wQty);
+            } else {
+              const maxWhalePos = getMomentumWhaleMaxLots(this.market, wBot, symbol, floatLots);
+              maxAvail = Math.max(0, maxWhalePos - wQty);
+            }
+            const qtyToPlace = Math.min(whaleAuctionQty, maxAvail);
+            if (qtyToPlace <= 0) continue;
+
+            // 分散 2 檔掛單：1 檔貼近撮合價搶成交，1 檔較積極（買高/賣低 1~2 tick）帶動開收盤定價
+            for (let lvl = 0; lvl < 2; lvl++) {
+              const step = lvl === 0 ? 0 : (wSide === 'BUY' ? 1 : -1) * (1 + Math.floor(rng.next() * 2));
+              const wPrice = TickSystem.snapPrice(
+                Math.max(ob.limitDown, Math.min(ob.limitUp, auctionAnchor + step * baseTick)),
+                false
+              );
+              const sliceQ = Math.max(2, Math.round(qtyToPlace * (lvl === 0 ? 0.55 : 0.45)));
+              if (TickSystem.isValidPrice(wPrice, ob.limitUp, ob.limitDown, false)) {
+                await this.placeSplitBookOrders(wBot.id, symbol, wSide, wPrice, sliceQ, false, sliceQ, wBot.traderTier, false);
+              }
+            }
+          }
+        }
+
+        const retailAuctionQty = Math.max(3, Math.round(tierBaseQty * 0.30));
+        for (const rBot of bots.filter((b) => b.strategy === 'RETAIL_SWARM')) {
+          const rSide: 'BUY' | 'SELL' =
+            rBot.retailStyle === 'DIP'
+              ? newsBias < -0.15 ? 'SELL' : 'BUY'
+              : rng.next() < 0.5 + newsBias * 0.2 ? 'BUY' : 'SELL';
+          for (let lvl = 0; lvl < 2; lvl++) {
+            const rOffset = Math.floor(rng.next() * 5) - 2;
+            const rPrice = TickSystem.snapPrice(
+              Math.max(ob.limitDown, Math.min(ob.limitUp, auctionAnchor + rOffset * baseTick)),
+              false
+            );
+            const rSliceQ = Math.max(2, Math.round(retailAuctionQty * (lvl === 0 ? 0.6 : 0.4)));
+            if (TickSystem.isValidPrice(rPrice, ob.limitUp, ob.limitDown, false)) {
+              await this.placeSplitBookOrders(rBot.id, symbol, rSide, rPrice, rSliceQ, false, rSliceQ, rBot.traderTier, false);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -699,10 +896,21 @@ export class MarketMakerBot {
     const params = this.market.getMarketMakerParams(symbol);
     if (!params.enabled) return;
 
-    await this.clearPassiveOrders(symbol);
-    this.passiveBookBySymbol.delete(symbol);
-
     const isFutures = this.market.isFuturesSymbol(symbol);
+    const isEtf = this.market.isEtfSymbol(symbol);
+    const prevSession = this.lastSessionBySymbol.get(symbol);
+    this.lastSessionBySymbol.set(symbol, 'TRADING');
+    this.passiveBookBySymbol.delete(symbol);
+    this.tickHigh20Cache.delete(symbol);
+    this.tickMaCache.delete(symbol);
+
+    if (isFutures || isEtf || prevSession !== 'TRADING') {
+      await this.clearPassiveOrders(symbol);
+      this.restingPassiveQtyBySymbol.delete(symbol);
+    } else {
+      await this.prunePassiveOrdersRolling(symbol);
+    }
+
     const ob = this.market.getOrderBook(symbol);
     if (!isFutures) {
       this.syncLevelHealth(symbol, ob.lastPrice);
@@ -743,6 +951,17 @@ export class MarketMakerBot {
           await executePropDealerStrategy(this.strategyCtx, bot, symbol, refPrice, newsBias, liqScale);
         } else if (bot.strategy === 'PASSIVE_LONG_FUND') {
           await executePassiveLongFundStrategy(this.strategyCtx, bot, symbol, refPrice, newsBias, liqScale, floatLots);
+        } else if (bot.strategy === 'FOREIGN_TECH_FEAR') {
+          await executeForeignTechFearStrategy(
+            this.strategyCtx,
+            bot,
+            symbol,
+            refPrice,
+            vwap,
+            recentTrades,
+            liqScale,
+            floatLots
+          );
         } else if (bot.strategy === 'ACTIVE_ETF_FUND') {
           await executeActiveEtfFundStrategy(this.strategyCtx, bot, symbol, refPrice, newsBias, liqScale, floatLots);
         } else if (bot.strategy === 'RETAIL_MOB') {
@@ -816,6 +1035,15 @@ export class MarketMakerBot {
           liqScale,
           floatLots
         );
+      } else if (bot.strategy === 'GEMINI_ALPHA_QUANT') {
+        await executeGeminiAlphaQuantStrategy(
+          this.strategyCtx,
+          bot,
+          symbol,
+          refPrice,
+          newsBias,
+          floatLots
+        );
       }
     }
   }
@@ -836,9 +1064,55 @@ export class MarketMakerBot {
   private async clearPassiveOrders(symbol: string): Promise<void> {
     const ids = this.passiveOrderIds.get(symbol) ?? [];
     for (const id of ids) {
-      await this.market.cancelOrder(id);
+      this.market.cancelOrderBySymbol(symbol, id);
     }
     this.passiveOrderIds.set(symbol, []);
+  }
+
+  /**
+   * 保留式滾動重鋪：盤中保留現價 ±10 檔內且方向正確的現存被動單，
+   * 僅撤除已偏離過遠或已無效的舊單，避免每 Tick 全撤造成價格一碰就滑。
+   */
+  private async prunePassiveOrdersRolling(symbol: string): Promise<void> {
+    const prevIds = this.passiveOrderIds.get(symbol) ?? [];
+    const restingMap = new Map<string, number>();
+    this.restingPassiveQtyBySymbol.set(symbol, restingMap);
+
+    if (prevIds.length === 0) return;
+
+    const prevIdSet = new Set(prevIds);
+    const ob = this.market.getOrderBook(symbol);
+    const tickSize = TickSystem.getTickSize(ob.lastPrice, false);
+    const maxKeepDist = tickSize * 6.5;
+    const keptIds: string[] = [];
+    const toCancel: Array<{ id: string; accountId: string }> = [];
+
+    this.market.forEachRestingBookOrder(symbol, (o) => {
+      if (!prevIdSet.has(o.id)) return;
+      const rem = o.quantity - o.filledQuantity;
+      if (rem <= 0) return;
+
+      const price = o.price;
+      const validSide =
+        price !== undefined &&
+        ((o.side === 'BUY' && price <= ob.lastPrice) || (o.side === 'SELL' && price >= ob.lastPrice));
+      const withinBand = price !== undefined && Math.abs(price - ob.lastPrice) <= maxKeepDist;
+
+      if (!validSide || !withinBand) {
+        toCancel.push({ id: o.id, accountId: o.accountId });
+      } else {
+        keptIds.push(o.id);
+        const key = `${o.accountId}|${o.side}|${price}`;
+        restingMap.set(key, (restingMap.get(key) ?? 0) + rem);
+        this.recordPassiveContribution(symbol, o.accountId, o.side, rem);
+      }
+    });
+
+    for (let i = 0; i < toCancel.length; i++) {
+      this.market.cancelOrderBySymbol(symbol, toCancel[i].id, toCancel[i].accountId);
+    }
+
+    this.passiveOrderIds.set(symbol, keptIds);
   }
 
   private trackPassive(symbol: string, orderId: string, _side?: OrderSide, _price?: number): void {
@@ -861,17 +1135,12 @@ export class MarketMakerBot {
   ): Promise<void> {
     let cappedQty = Math.max(1, Math.round(totalQty));
 
-    // 只有主動單（safeTakeOrder）在 9.3% 以上轉市價；被動掛單維持限價排隊。
-    // 漲停鎖住後不再掛被動賣單、跌停鎖住後不再掛被動買單（掛了也是白白被吃）；
-    // 另一邊照原本的五檔掛單邏輯排隊，不夾到漲跌停價。
     if (!this.market.isFuturesSymbol(symbol)) {
       const limitOb = this.market.getOrderBook(symbol);
       if (limitOb.lastPrice >= limitOb.limitUp && side === 'SELL') return;
       if (limitOb.lastPrice <= limitOb.limitDown && side === 'BUY') return;
     }
 
-    // ETF 繞過價位血條與「不得貼現價」的閘門，報價才會跟著指數跳；
-    // 交叉風險交給 postOnly 由撮合引擎擋掉。
     const isEtf = this.market.isEtfSymbol(symbol);
 
     if (!isEtf && !this.market.isFuturesSymbol(symbol) && isPostOnly) {
@@ -886,36 +1155,30 @@ export class MarketMakerBot {
         return;
       }
 
-      if (!bypassLevelGate) {
-        const capTier = this.market.getStockCapTier(symbol);
-        const tickSize = TickSystem.getTickSize(ob.lastPrice, false);
-        const isLevel1 = Math.abs(price - ob.lastPrice) <= tickSize * 1.1;
-        const health = this.syncLevelHealth(symbol, ob.lastPrice);
-        const maxLevelTotal = isLevel1
-          ? Math.max(1, side === 'SELL' ? health.askRemaining : health.bidRemaining)
-          : capTier === 'LARGE'
-            ? 900
-            : capTier === 'MID'
-              ? 220
-              : 75;
-
-        const key = `${symbol}:${side}:${price}`;
-        const alreadyAllocated = this.tickLevelAllocated.get(key) ?? 0;
-        if (alreadyAllocated >= maxLevelTotal) {
-          this.recordDiag(symbol, accountId, 'SKIP_LEVEL_GATE');
+      // 保留式滾動補單：若該 Bot 在此價位已有 >= 50% 目標量的現存掛單則不重複堆疊，否則僅補齊差額
+      const restingMap = this.restingPassiveQtyBySymbol.get(symbol);
+      if (restingMap) {
+        const botKey = `${accountId}|${side}|${price}`;
+        const existingBotQty = restingMap.get(botKey) ?? 0;
+        if (existingBotQty >= cappedQty * 0.5) {
           return;
         }
-
-        cappedQty = Math.min(cappedQty, maxLevelTotal - alreadyAllocated);
-        this.tickLevelAllocated.set(key, alreadyAllocated + cappedQty);
+        cappedQty = Math.max(0, cappedQty - existingBotQty);
+        if (cappedQty <= 0) return;
+        restingMap.set(botKey, existingBotQty + cappedQty);
       }
+
+      if (!bypassLevelGate) {
+        // 已直接將各策略被動掛單基值砍至約 30%，依個股股本與週轉率自然縮放
+      }
+
       this.recordPassiveContribution(symbol, accountId, side, cappedQty);
     }
 
     if (cappedQty <= 0) return;
 
     let remaining = cappedQty;
-    let maxSplits = 4;
+    let maxSplits = 2;
 
     while (remaining > 0 && maxSplits-- > 0) {
       const chunkQty = Math.min(499, remaining);
@@ -944,68 +1207,6 @@ export class MarketMakerBot {
     }
   }
 
-  private pickWeightedLiquidityProvider(
-    symbol: string,
-    takerSide: 'BUY' | 'SELL',
-    excludeAccountId: string
-  ): BotProfile | undefined {
-    const rng = this.market.rng;
-    const bots = this.market.getBotProfiles();
-    // ETF 流動性一律由自營商提供（老大 12-09 定）。
-    if (this.market.isEtfSymbol(symbol)) {
-      return bots.find((b) => b.id === DEALER_ACCOUNT_ID);
-    }
-    const passiveSide: 'BUY' | 'SELL' = takerSide === 'BUY' ? 'SELL' : 'BUY';
-    const symMap = this.passiveBookBySymbol.get(symbol);
-
-    const candidates: { bot: BotProfile; weight: number }[] = [];
-    let totalWeight = 0;
-
-    if (symMap) {
-      for (const [accId, contrib] of symMap.entries()) {
-        if (accId === excludeAccountId) continue;
-        const w = passiveSide === 'SELL' ? contrib.sellQty : contrib.buyQty;
-        if (w <= 0) continue;
-        const bot = bots.find((b) => b.id === accId);
-        if (bot) {
-          candidates.push({ bot, weight: w });
-          totalWeight += w;
-        }
-      }
-    }
-
-    if (totalWeight > 0 && candidates.length > 0) {
-      let roll = rng.next() * totalWeight;
-      for (const item of candidates) {
-        roll -= item.weight;
-        if (roll <= 0) {
-          return item.bot;
-        }
-      }
-      return candidates[candidates.length - 1].bot;
-    }
-
-    const capTier = this.market.getStockCapTier(symbol);
-    if (capTier === 'LARGE') {
-      const foreignFallback = bots.filter(
-        (b) => (b.id === 'foreign_value_1' || b.id === 'foreign_sovereign_1' || b.strategy === 'PASSIVE_LONG_FUND') && b.id !== excludeAccountId
-      );
-      if (foreignFallback.length > 0) {
-        return foreignFallback[Math.floor(rng.next() * foreignFallback.length)];
-      }
-    }
-    if (capTier === 'MID') {
-      const midFallback = bots.filter(
-        (b) => (b.id === 'trust_growth_1' || b.strategy === 'PASSIVE_LONG_FUND' || b.strategy === 'PROP_DEALER') && b.id !== excludeAccountId
-      );
-      if (midFallback.length > 0) {
-        return midFallback[Math.floor(rng.next() * midFallback.length)];
-      }
-    }
-    return bots.find((b) => b.id !== excludeAccountId && b.strategy === 'PROP_DEALER') ?? bots[0];
-  }
-
-  /** 漲跌幅 ≥9.3% 或已貼漲跌停。 */
   private isLimitMove(symbol: string): boolean {
     const ob = this.market.getOrderBook(symbol);
     if (ob.lastPrice >= ob.limitUp || ob.lastPrice <= ob.limitDown) return true;
@@ -1014,10 +1215,6 @@ export class MarketMakerBot {
     return Math.abs((ob.lastPrice - ref) / ref) >= 0.093;
   }
 
-  /**
-   * 主力／對沖基金剛把價格掃上漲停或跌停那一刻，追加一筆市價大單鎖住。
-   * 只看這一筆 take 進來前還沒在漲跌停、出去後已貼上去，避免同一根漲停每 tick 重複加單。
-   */
   private async maybeLockLimit(
     accountId: string,
     symbol: string,
@@ -1029,18 +1226,27 @@ export class MarketMakerBot {
     if (!bot || bot.strategy !== 'MOMENTUM_WHALE') return;
 
     const ob = this.market.getOrderBook(symbol);
-    if (beforeOb.lastPrice < beforeOb.limitUp && ob.lastPrice >= ob.limitUp) {
+    const hitUp = beforeOb.lastPrice < beforeOb.limitUp && ob.lastPrice >= ob.limitUp;
+    const hitDown = beforeOb.lastPrice > beforeOb.limitDown && ob.lastPrice <= ob.limitDown;
+    if (!hitUp && !hitDown) return;
+
+    const tradingDay = this.market.getGameClock().tradingDay;
+    const lockKey = `${accountId}|${symbol}`;
+    let lockRec = this.limitLockCountByDay.get(lockKey);
+    if (!lockRec || lockRec.day !== tradingDay) {
+      lockRec = { day: tradingDay, count: 0 };
+      this.limitLockCountByDay.set(lockKey, lockRec);
+    }
+    if (lockRec.count >= 2) return;
+    lockRec.count += 1;
+
+    if (hitUp) {
       await this.placeLimitLockOrder(accountId, symbol, 'BUY', bot.traderTier);
-    } else if (beforeOb.lastPrice > beforeOb.limitDown && ob.lastPrice <= ob.limitDown) {
+    } else {
       await this.placeLimitLockOrder(accountId, symbol, 'SELL', bot.traderTier);
     }
   }
 
-  /**
-   * 鎖漲跌停的大單：市價單吃光另一邊後，剩下的留在漲停／跌停價排隊。
-   * 張數抓流通張數的 0.15%，單筆上限 499 張所以拆筆，最少 499、最多 1,996。
-   * 刻意不掛進 passiveOrderIds，跨 tick 才不會被 clearPassiveOrders 清掉，牆鎖得住。
-   */
   private async placeLimitLockOrder(
     accountId: string,
     symbol: string,
@@ -1049,7 +1255,7 @@ export class MarketMakerBot {
   ): Promise<void> {
     const valuation = this.market.getStockValuation(symbol);
     const floatLots = valuation?.fundamental.floatLots ?? 200_000;
-    let remaining = Math.min(1996, Math.max(499, Math.round(floatLots * 0.0015)));
+    let remaining = Math.max(499, Math.round(floatLots * 0.0015));
 
     while (remaining > 0) {
       const chunk = Math.min(499, remaining);
@@ -1070,13 +1276,6 @@ export class MarketMakerBot {
     }
   }
 
-
-
-  /**
-   * 把原本那筆買賣直接改用市價單送，數量照策略算出來的張數，不另外切固定張數。
-   * 買在漲停、賣在跌停時吃不完就留在漲停／跌停價排隊；其餘吃不完撤掉，
-   * 避免市價單殘骸掛在另一邊的漲跌停價。
-   */
   private async placeMarketOrder(
     accountId: string,
     symbol: string,
@@ -1104,7 +1303,7 @@ export class MarketMakerBot {
           try {
             await this.market.cancelOrder(order.id);
           } catch {
-            /* 已成交完就沒得撤 */
+            /* ignore */
           }
         }
       }
@@ -1127,10 +1326,6 @@ export class MarketMakerBot {
     await this.maybeLockLimit(accountId, symbol, beforeOb);
   }
 
-  /**
-   * ETF 主動單：照真實委託簿逐層吃，吃到錨點附近就停；簿上沒量才補市價單。
-   * 不吃 levelHealth，所以成交價會跟著自營商的造市報價即時跳動。
-   */
   private async executeEtfTakeOrder(
     accountId: string,
     symbol: string,
@@ -1171,7 +1366,7 @@ export class MarketMakerBot {
       levels++;
     }
 
-    if (remaining > 0) {
+    if (remaining > 0 && this.market.getGameClock().session === 'TRADING') {
       try {
         const order = await this.market.placeOrder({
           accountId,
@@ -1200,187 +1395,14 @@ export class MarketMakerBot {
   ): Promise<void> {
     if (quantity <= 0) return;
 
-    // ETF 直接吃委託簿上的真實掛單，不跑 levelHealth 的鎖價累積。
     if (this.market.isEtfSymbol(symbol)) {
       await this.executeEtfTakeOrder(accountId, symbol, side, quantity, traderTier);
       return;
     }
 
-    if (this.isLimitMove(symbol)) {
+    if (this.market.getGameClock().session === 'TRADING' && this.isLimitMove(symbol)) {
       await this.placeMarketOrder(accountId, symbol, side, quantity, traderTier);
       return;
-    }
-
-    if (!this.market.isFuturesSymbol(symbol)) {
-      const ob = this.market.getOrderBook(symbol);
-      const health = this.syncLevelHealth(symbol, ob.lastPrice);
-      const provider = this.pickWeightedLiquidityProvider(symbol, side, accountId);
-
-      // 1. 若有玩家掛在最優價的真實限價單（非 bot 被動單），優先撮合玩家單
-      let remaining = quantity;
-      const bestOpp = side === 'BUY' ? ob.asks[0] : ob.bids[0];
-      const hasPlayerOrderAtBest =
-        bestOpp &&
-        this.market
-          .getOpenOrders(symbol)
-          .some((o) => o.side !== side && o.price === bestOpp.price);
-
-      if (bestOpp && hasPlayerOrderAtBest) {
-        const directQty = Math.min(remaining, bestOpp.visibleQuantity);
-        if (directQty > 0) {
-          try {
-            const directOrder = await this.market.placeOrder({
-              accountId,
-              symbol,
-              side,
-              type: 'LIMIT',
-              price: bestOpp.price,
-              quantity: directQty,
-              traderTier,
-            });
-            this.recordDiag(symbol, accountId, 'PLACED_TAKE');
-            remaining -= directOrder.filledQuantity;
-            if (directOrder.status === 'OPEN' || directOrder.status === 'PARTIAL') {
-              await this.market.cancelOrder(directOrder.id);
-            }
-          } catch (err) {
-            this.recordRejectError(symbol, accountId, err);
-            return;
-          }
-        }
-      }
-
-      if (remaining <= 0) return;
-
-      // 2. 當前價位血條（levelHealth）尚未耗盡前，鎖定在 updatedOb.lastPrice 成交，絕不提前跳價
-      const updatedOb = this.market.getOrderBook(symbol);
-      if (side === 'BUY') {
-        if (health.askRemaining > remaining) {
-          health.askRemaining -= remaining;
-          if (provider && provider.id !== accountId) {
-            try {
-              const counter = await this.market.placeOrder({
-                accountId: provider.id,
-                symbol,
-                side: 'SELL',
-                type: 'LIMIT',
-                price: updatedOb.lastPrice,
-                quantity: remaining,
-                traderTier: provider.traderTier,
-              });
-              this.recordDiag(symbol, provider.id, 'PLACED_PASSIVE');
-              try {
-                const taker = await this.market.placeOrder({
-                  accountId,
-                  symbol,
-                  side: 'BUY',
-                  type: 'LIMIT',
-                  price: updatedOb.lastPrice,
-                  quantity: remaining,
-                  traderTier,
-                });
-                this.recordDiag(symbol, accountId, 'PLACED_TAKE');
-                if (taker.status === 'OPEN' || taker.status === 'PARTIAL') await this.market.cancelOrder(taker.id);
-              } catch (takerErr) {
-                this.recordRejectError(symbol, accountId, takerErr);
-              }
-              if (counter.status === 'OPEN' || counter.status === 'PARTIAL') await this.market.cancelOrder(counter.id);
-            } catch (counterErr) {
-              this.recordRejectError(symbol, provider.id, counterErr);
-            }
-          }
-          return;
-        }
-
-        const nextAsk = Math.min(updatedOb.limitUp, TickSystem.stepUp(updatedOb.lastPrice, false));
-        const base = this.getBaseLevelHealth(symbol);
-        this.levelHealth.set(symbol, {
-          anchorPrice: nextAsk,
-          askRemaining: base,
-          bidRemaining: base,
-        });
-        try {
-          const order = await this.market.placeOrder({
-            accountId,
-            symbol,
-            side: 'BUY',
-            type: 'LIMIT',
-            price: nextAsk,
-            quantity: remaining,
-            traderTier,
-          });
-          this.recordDiag(symbol, accountId, 'PLACED_TAKE');
-          if (order.status === 'OPEN' || order.status === 'PARTIAL') {
-            await this.market.cancelOrder(order.id);
-          }
-        } catch (err) {
-          this.recordRejectError(symbol, accountId, err);
-        }
-        return;
-      } else {
-        if (health.bidRemaining > remaining) {
-          health.bidRemaining -= remaining;
-          if (provider && provider.id !== accountId) {
-            try {
-              const counter = await this.market.placeOrder({
-                accountId: provider.id,
-                symbol,
-                side: 'BUY',
-                type: 'LIMIT',
-                price: updatedOb.lastPrice,
-                quantity: remaining,
-                traderTier: provider.traderTier,
-              });
-              this.recordDiag(symbol, provider.id, 'PLACED_PASSIVE');
-              try {
-                const taker = await this.market.placeOrder({
-                  accountId,
-                  symbol,
-                  side: 'SELL',
-                  type: 'LIMIT',
-                  price: updatedOb.lastPrice,
-                  quantity: remaining,
-                  traderTier,
-                });
-                this.recordDiag(symbol, accountId, 'PLACED_TAKE');
-                if (taker.status === 'OPEN' || taker.status === 'PARTIAL') await this.market.cancelOrder(taker.id);
-              } catch (takerErr) {
-                this.recordRejectError(symbol, accountId, takerErr);
-              }
-              if (counter.status === 'OPEN' || counter.status === 'PARTIAL') await this.market.cancelOrder(counter.id);
-            } catch (counterErr) {
-              this.recordRejectError(symbol, provider.id, counterErr);
-            }
-          }
-          return;
-        }
-
-        const nextBid = Math.max(updatedOb.limitDown, TickSystem.stepDown(updatedOb.lastPrice, false));
-        const base = this.getBaseLevelHealth(symbol);
-        this.levelHealth.set(symbol, {
-          anchorPrice: nextBid,
-          askRemaining: base,
-          bidRemaining: base,
-        });
-        try {
-          const order = await this.market.placeOrder({
-            accountId,
-            symbol,
-            side: 'SELL',
-            type: 'LIMIT',
-            price: nextBid,
-            quantity: remaining,
-            traderTier,
-          });
-          this.recordDiag(symbol, accountId, 'PLACED_TAKE');
-          if (order.status === 'OPEN' || order.status === 'PARTIAL') {
-            await this.market.cancelOrder(order.id);
-          }
-        } catch (err) {
-          this.recordRejectError(symbol, accountId, err);
-        }
-        return;
-      }
     }
 
     try {

@@ -20,6 +20,7 @@ import type {
   OrderBookSnapshot,
   ParticipantGroup,
   PerformanceStats,
+  PriceVolumeLevel,
   SectorId,
   SectorMeta,
   StockValuationSummary,
@@ -45,6 +46,8 @@ import {
 } from '../config/stocks';
 import {
   MACRO_RATE_TEMPLATES,
+  type MacroNewsTemplate,
+  type MacroRateType,
   SECTOR_NEWS_TEMPLATES,
   STOCK_FLASH_TEMPLATES,
 } from '../config/news';
@@ -79,7 +82,9 @@ interface SymbolContext {
   mmParams: MarketMakerParams;
   fundamental: FundamentalState;
   news: NewsSentimentState;
-  /** 最近兩次財報（月營收／季報）的驚喜度，季報方向會參考它。 */
+  foreignTargetPrice: number;
+  foreignTargetUpdatedDay: number;
+  dailyPriceVolumes: Map<number, PriceVolumeLevel>;
   reportSurprises?: number[];
   isFutures?: boolean;
   isEtf?: boolean;
@@ -109,6 +114,47 @@ export interface SimulationStepEvent {
   tradingDay: number;
 }
 
+export interface BrokerBranchMeta {
+  id: string;
+  name: string;
+  region: 'DOMESTIC' | 'FOREIGN';
+}
+
+export interface DailyBrokerFlowRow {
+  brokerId: string;
+  name: string;
+  region: 'DOMESTIC' | 'FOREIGN';
+  buyQty: number;
+  buyAmount: number;
+  avgBuyPrice: number;
+  sellQty: number;
+  sellAmount: number;
+  avgSellPrice: number;
+  netQty: number;
+  netAmount: number;
+}
+
+interface DailyBrokerBucket {
+  buyQty: number;
+  buyAmount: number;
+  sellQty: number;
+  sellAmount: number;
+}
+
+const BROKER_BRANCHES: BrokerBranchMeta[] = [
+  { id: 'dom_taipei_main', name: '寶島證券-台北總部', region: 'DOMESTIC' },
+  { id: 'dom_xinyi', name: '華夏證券-信義分點', region: 'DOMESTIC' },
+  { id: 'dom_hsinchu', name: '福爾摩沙-竹科分點', region: 'DOMESTIC' },
+  { id: 'for_starlight', name: '星辰環球 (Starlight)', region: 'FOREIGN' },
+  { id: 'for_silverrock', name: '白銀資本 (SilverRock)', region: 'FOREIGN' },
+  { id: 'for_bluewhale', name: '藍鯨投資 (BlueWhale)', region: 'FOREIGN' },
+  { id: 'for_aurora', name: '極光證券 (Aurora)', region: 'FOREIGN' },
+  { id: 'for_goldtree', name: '黃金樹資本 (GoldTree)', region: 'FOREIGN' },
+];
+
+const DOMESTIC_BROKER_IDS = BROKER_BRANCHES.filter((b) => b.region === 'DOMESTIC').map((b) => b.id);
+const FOREIGN_BROKER_IDS = BROKER_BRANCHES.filter((b) => b.region === 'FOREIGN').map((b) => b.id);
+
 const PARTICIPANT_META: { group: ParticipantGroup; label: string }[] = [
   { group: 'PLAYER', label: '玩家' },
   { group: 'FOREIGN', label: '外資法人' },
@@ -126,9 +172,8 @@ export class LocalMarketAdapter implements IMarketAdapter {
   private static readonly MAX_INITIAL_FLOAT_RATIO = 0.85;
   private static readonly MAX_FLOW_HISTORY_DAYS = 60;
   static readonly SHORT_LENDER_ACCOUNT_ID = 'prop_dealer_1';
-  /** ETF 固定跳動單位：不跟台股價格級距跑，100 元附近也是 0.1（老大 12-09 定）。 */
   static readonly ETF_TICK_SIZE = 0.1;
-  static readonly DAILY_SHORT_BORROW_RATE = 0.0001; // 每日借券息 0.01%（年化約 3.65%）
+  static readonly DAILY_SHORT_BORROW_RATE = 0.0001;
 
   readonly rng: Rng;
 
@@ -143,12 +188,19 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
   private botProfiles: BotProfile[] = [];
   private accountGroupMap = new Map<string, ParticipantGroup>();
+  private botBrokerMap = new Map<string, string>();
+  private domesticBrokerPool: string[] = [];
+  private foreignBrokerPool: string[] = [];
 
-  // 帳戶級別活躍掛單索引（O(1) 追蹤，消除 placeOrder 全盤掃描瓶頸）
   private openOrdersByAccount = new Map<string, Map<string, Order>>();
 
   private dailyFlows = new Map<string, Record<ParticipantGroup, DailyFlowStat>>();
+  private dailyAccountFlows = new Map<
+    string,
+    Map<string, { buyQty: number; sellQty: number; buyAmount: number; sellAmount: number }>
+  >();
   private flowHistoryByDay = new Map<number, Record<string, Record<ParticipantGroup, DailyFlowStat>>>();
+  private brokerFlowHistoryByDay = new Map<number, Record<string, Record<string, DailyBrokerBucket>>>();
   private newsFeed: NewsFeedItem[] = [];
   private newsSeq = 0;
   private flashRolledDay = 0;
@@ -158,10 +210,26 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
   private fearIndex = 40.0;
   private crisisUntilTradingDay = 0;
+  private recessionUntilTradingDay = 0;
+  private recessionValuationScale = 1.0;
+  private middleEastWarActive = false;
+  private middleEastWarStartDay = 0;
+  private middleEastWarFirstHikeDone = false;
+  private rateCycleType: 'HIKE' | 'CUT' | null = null;
+  private rateCycleUntilDay = 0;
+  private lastMiddleEastWarDay = -999;
+  private lastHikeCycleDay = -999;
+  private lastCutCycleDay = -999;
+  private lastMacroThemeDay = -999;
+  private superCycleSymbol: string | null = null;
+  private superCyclePhase: 'BOOM' | 'BUST' | null = null;
+  private superCycleNextStepDay = 0;
+  private superCycleBoomEndDay = 0;
+  private superCycleBustEndDay = 0;
+  private lastSuperCycleDay = -999;
   private sentimentPhase = 0.0;
   private sentimentAcc = 0.0;
 
-  // Ornstein-Uhlenbeck 均值回歸景氣與恐慌基準狀態
   private marketRegime = 0.0;
   private stockIdioRegime = new Map<string, number>();
   private fearBaseline = 42.0;
@@ -172,10 +240,10 @@ export class LocalMarketAdapter implements IMarketAdapter {
   private indexRefPoints = INDEX_BASE_POINTS;
   private indexLastPoints = INDEX_BASE_POINTS;
 
-  // 國安基金護盤判定：綜合指數自 15 個交易日內的峰值回落 ≥20% 就啟動一次。
   private indexPeakPoints = INDEX_BASE_POINTS;
   private indexDeepDrawdownDays = 0;
   private nationalFundArmed = true;
+  private lastNationalFundDay = -999;
   private indexCloseHistory: Array<{ day: number; points: number }> = [];
 
   static readonly PRE_OPEN_REAL_SEC = 60;
@@ -186,6 +254,10 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
   private totalRealSec = 0;
   private lastAppliedSession: MarketSession = 'PRE_OPEN';
+  private suppressIndexCandleUpdates = false;
+  private batchAuctionIndexTurnover = 0;
+  private batchAuctionLastTrade: Trade | null = null;
+  private batchAuctionSectorTurnover = new Map<SectorId, { turnover: number; trade: Trade }>();
 
   constructor(
     initialCash = 1_000_000,
@@ -198,8 +270,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     this.accountManager.createAccount(this.defaultPlayerId, 'RETAIL', initialCash, 2, 0);
     this.accountGroupMap.set(this.defaultPlayerId, 'PLAYER');
 
-    const scale = Math.max(1, stocks.length / 2);
-    this.poolScale = scale;
+    this.poolScale = 1;
 
     this.initDailyFlowBucket(INDEX_SYMBOL);
 
@@ -219,8 +290,6 @@ export class LocalMarketAdapter implements IMarketAdapter {
       this.registerSymbolFromConfig(s, false);
     }
 
-    // 新局開場價隨機化（老大 12-09 定）：個股從 PE/PB 區間 25%~75% 分位抽開局倍數，
-    // 抽完再重算大盤基期除數，讓 MKTIDX 開盤仍是 20,000 點。讀檔路徑不會呼叫這裡。
     this.randomizeOpeningPrices();
 
     this.recomputeAllIndexBaseCaps();
@@ -236,6 +305,9 @@ export class LocalMarketAdapter implements IMarketAdapter {
   }
 
   private randomizeOpeningPrices(): void {
+    const sectorGrowthDelta: Partial<Record<SectorId, number>> = {};
+    const sectorPhaseShift: Partial<Record<SectorId, number>> = {};
+
     for (const ctx of this.symbols.values()) {
       if (ctx.isFutures || ctx.isEtf) continue;
       const f = ctx.fundamental;
@@ -245,13 +317,26 @@ export class LocalMarketAdapter implements IMarketAdapter {
       const base = f.model === 'PB' ? f.bvps : f.eps;
       if (!(base > 0)) continue;
 
-      const u = 0.25 + this.rng.next() * 0.5;
+      if (sectorGrowthDelta[ctx.sector] === undefined) {
+        sectorGrowthDelta[ctx.sector] = -0.0012 + this.rng.next() * 0.0027;
+        sectorPhaseShift[ctx.sector] = (this.rng.next() - 0.5) * 1.1;
+      }
+
+      const growthJitter = (this.rng.next() - 0.5) * 0.0008;
+      f.epsGrowthRate = Math.max(
+        0.0002,
+        Math.round((f.epsGrowthRate + (sectorGrowthDelta[ctx.sector] ?? 0) + growthJitter) * 100000) / 100000
+      );
+      const phaseJitter = (this.rng.next() - 0.5) * 0.25;
+      const initPhase = clampVal((sectorPhaseShift[ctx.sector] ?? 0) + phaseJitter, -1.0, 1.0);
+      f.regimePhase = initPhase;
+      this.stockIdioRegime.set(ctx.symbol, clampVal(Math.sin(initPhase), -1, 1));
+
+      const u = 0.40 + this.rng.next() * 0.20;
       const mult = lo + (hi - lo) * u;
       const initPrice = TickSystem.snapPrice(Math.max(1, base * mult), false);
 
       ctx.engine.resetOpeningQuote(initPrice);
-      // 開局價同時當初始公平價值基準：把估值中樞（fairMultiple）搬到抽到的倍數，
-      // 這樣隔天不會突然跳回原本的 PE/PB 中樞，開局的隨機性才留得住。
       f.fairMultiple = mult;
       f.intrinsicValue = initPrice;
 
@@ -309,6 +394,9 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return 'SMALL';
   }
 
+  /**
+   * 券源總額與可借張數：自營商 80% 庫存 + 投信 ETF 10% 庫存 + 價值外資 10% 庫存。
+   */
   getStockBorrowStatus(symbol: string): {
     targetPoolLots: number;
     dealerOwnedLots: number;
@@ -323,22 +411,33 @@ export class LocalMarketAdapter implements IMarketAdapter {
       };
     }
 
+    const dealerQty = Math.max(
+      0,
+      this.accountManager.getAccountState('prop_dealer_1').positions[symbol]?.quantity ?? 0
+    );
+    const foreignTechQty = Math.max(
+      0,
+      this.accountManager.getAccountState('foreign_tech_fear_1').positions[symbol]?.quantity ?? 0
+    );
+    const foreignValQty =
+      Math.max(0, this.accountManager.getAccountState('foreign_value_1').positions[symbol]?.quantity ?? 0) +
+      Math.max(0, this.accountManager.getAccountState('foreign_sovereign_1').positions[symbol]?.quantity ?? 0);
+
+    const totalShortCapLots = Math.floor(
+      dealerQty * 0.8 + foreignTechQty * 0.1 + foreignValQty * 0.1
+    );
+
     const dealerBot = this.botProfiles.find((b) => b.id === LocalMarketAdapter.SHORT_LENDER_ACCOUNT_ID);
     const capTier = this.getStockCapTier(symbol);
     const rawRatio = dealerBot ? this.calcBotRawRatioForSymbol(dealerBot, capTier, ctx.sector) : 0.015;
     const targetPoolLots = Math.max(200, Math.round(ctx.fundamental.floatLots * Math.max(0.005, rawRatio)));
-    const dealerOwnedLots = Math.max(
-      0,
-      this.accountManager.getAccountState(LocalMarketAdapter.SHORT_LENDER_ACCOUNT_ID).positions[symbol]?.quantity ?? 0
-    );
-    const availableBorrowLots = this.accountManager.getAvailableBorrowLots(
-      symbol,
-      LocalMarketAdapter.SHORT_LENDER_ACCOUNT_ID
-    );
+
+    const totalShortUsed = this.accountManager.getTotalShortUsedLots(symbol);
+    const availableBorrowLots = Math.max(0, totalShortCapLots - totalShortUsed);
 
     return {
       targetPoolLots,
-      dealerOwnedLots,
+      dealerOwnedLots: dealerQty,
       availableBorrowLots,
     };
   }
@@ -366,25 +465,26 @@ export class LocalMarketAdapter implements IMarketAdapter {
     this.fearIndex = clampVal(this.fearIndex + delta, 12, 92);
   }
 
-  /** 金融海嘯（console 指令）：估值打折、全市場轉空、恐慌拉滿；主力由 bot 那邊轉 DUMP。 */
+  /** 金融海嘯：估值直接乘以 0.75、引發後續 20 天經濟衰退。 */
   triggerFinancialCrisis(): void {
     const day = this.getGameClock().tradingDay;
-    const headline = '【金融海嘯】全球金融市場爆發系統性危機，恐慌賣壓全面湧現、估值全面下修';
+    const headline = '【金融海嘯】全球金融市場爆發系統性危機，經濟進入衰退期、企業估值全面下修';
+    this.recessionValuationScale = 0.75;
     for (const ctx of this.symbols.values()) {
       if (ctx.isFutures || ctx.isEtf) continue;
       ctx.news = {
         ...ctx.news,
         headline,
         sentimentScore: -1,
-        valuationMultiplier: Math.max(0.5, Math.round(ctx.news.valuationMultiplier * 85) / 100),
-        momentumBias: -0.9,
-        decayPerDay: 0.3,
+        momentumBias: -0.95,
+        decayPerDay: 0.25,
         updatedAtDay: day,
       };
     }
     this.fearIndex = 92;
     this.ambientFearOffset = -14;
     this.crisisUntilTradingDay = day + 2;
+    this.recessionUntilTradingDay = day + 20;
     this.pushNewsFeed('FLASH', '系統性風險', headline, -0.95);
   }
 
@@ -437,6 +537,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     const cashScale = cloned.skipPoolScale ? 1 : this.poolScale;
     const totalCapital = Math.round(cloned.initialCash * cashScale);
     this.accountGroupMap.set(cloned.id, cloned.group);
+    this.assignBrokerToBot(cloned);
     this.accountManager.createAccount(
       cloned.id,
       cloned.traderTier,
@@ -448,6 +549,67 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
     if (cloned.holdingWeight && cloned.holdingWeight > 0) {
       this.grantBotInitialHoldings(cloned);
+    } else if (
+      cloned.id === 'macro_hedge_fund' ||
+      cloned.id === 'tech_momentum_hf' ||
+      cloned.id === 'event_arb_hf' ||
+      cloned.id === 'pacific_macro_hf' ||
+      cloned.id === 'biotech_quant_hf'
+    ) {
+      this.grantHedgeFundRandomSeedHoldings(cloned);
+    }
+  }
+
+  /** 為對沖基金於開局扣現金隨機派發 25%~45% 資金的 2~4 檔底倉，錯開建倉與出貨節奏 */
+  private grantHedgeFundRandomSeedHoldings(bot: BotProfile): void {
+    const candidates = Array.from(this.symbols.values())
+      .filter((ctx) => !ctx.isFutures && !ctx.isEtf && ctx.engine.getRefPrice() > 0)
+      .sort((a, b) => a.symbol.localeCompare(b.symbol));
+    if (candidates.length === 0) return;
+
+    const acc = this.accountManager.getAccountState(bot.id);
+    if (acc.cash <= 0) return;
+
+    const seedCashRatio = 0.25 + this.rng.next() * 0.20;
+    const totalSeedBudget = Math.floor(acc.cash * seedCashRatio);
+    if (totalSeedBudget <= 0) return;
+
+    const pickCount = Math.min(candidates.length, 2 + Math.floor(this.rng.next() * 3));
+    const pool = candidates.map((ctx) => ({
+      ctx,
+      weight: Math.max(0.05, bot.sectorBias?.[ctx.sector] ?? 1.0),
+    }));
+    const picked: SymbolContext[] = [];
+
+    for (let i = 0; i < pickCount && pool.length > 0; i++) {
+      const totalW = pool.reduce((sum, item) => sum + item.weight, 0);
+      let roll = this.rng.next() * totalW;
+      let chosenIdx = pool.length - 1;
+      for (let j = 0; j < pool.length; j++) {
+        roll -= pool[j].weight;
+        if (roll <= 0) {
+          chosenIdx = j;
+          break;
+        }
+      }
+      picked.push(pool[chosenIdx].ctx);
+      pool.splice(chosenIdx, 1);
+    }
+
+    const rawShares = picked.map(() => 0.6 + this.rng.next() * 0.8);
+    const shareSum = rawShares.reduce((sum, v) => sum + v, 0);
+
+    for (let i = 0; i < picked.length; i++) {
+      const ctx = picked[i];
+      const refPrice = ctx.engine.getRefPrice();
+      const allocBudget = totalSeedBudget * (rawShares[i] / shareSum);
+      const capLots = getMomentumWhaleMaxLots(this, bot, ctx.symbol, ctx.fundamental.floatLots);
+      const maxSeedLots = Math.max(1, Math.floor(capLots * 0.60));
+      const affordLots = Math.floor(this.accountManager.getAccountState(bot.id).cash / (refPrice * 1000));
+      const lots = Math.min(maxSeedLots, affordLots, Math.floor(allocBudget / (refPrice * 1000)));
+      if (lots >= 1) {
+        this.accountManager.grantInitialPosition(bot.id, ctx.symbol, lots, refPrice, true);
+      }
     }
   }
 
@@ -601,6 +763,9 @@ export class LocalMarketAdapter implements IMarketAdapter {
       },
       fundamental,
       news: this.createDefaultNewsState(FUTURES_SYMBOL, 1),
+      foreignTargetPrice: 0,
+      foreignTargetUpdatedDay: 1,
+      dailyPriceVolumes: new Map(),
       isFutures: true,
     });
   }
@@ -613,7 +778,6 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return Boolean(this.symbols.get(symbol)?.isEtf);
   }
 
-  /** 這一檔目前的跳動單位（ETF 固定 0.1；個股依價格級距、期貨 1 點）。 */
   getPriceTickSize(symbol: string): number {
     const ctx = this.symbols.get(symbol);
     if (!ctx) return 0.1;
@@ -636,18 +800,12 @@ export class LocalMarketAdapter implements IMarketAdapter {
     };
   }
 
-  /**
-   * ETF 理論錨點＝ETF 昨收 × (1 + 基準指數當日漲跌幅 × 槓桿)。
-   * 錨點仍受 ETF 自己的漲跌停限制（原型 ±10%、正三倍 ±30%），不能無限放大。
-   */
   getEtfAnchorPrice(symbol: string): number {
     const ctx = this.symbols.get(symbol);
     if (!ctx) return 0;
     if (!ctx.isEtf) return ctx.engine.getRefPrice();
 
     const leverage = ctx.etfLeverage ?? 1;
-    // 試撮時 indexLastPoints 不會動（沒有成交），ETF 錨點要跟「當下試撮模擬指數」走，
-    // 否則收盤競價會停在 13:25 的舊價位。
     const indexQuote = this.getIndexQuote(ctx.etfBenchmarkSymbol ?? INDEX_SYMBOL, true);
     const indexChangePct =
       indexQuote.refPoints > 0
@@ -775,11 +933,14 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
     this.shiftFearIndex(-clampedScore * 5.0);
 
+    const prevMult = ctx.news.valuationMultiplier > 0 ? ctx.news.valuationMultiplier : 1;
+    const nextMult = clampVal(prevMult * (1 + clampedImpact), 0.4, 1.6);
+
     ctx.news = {
       symbol,
       headline: event.headline,
       sentimentScore: Math.round(clampedScore * 100) / 100,
-      valuationMultiplier: Math.round((1 + clampedImpact) * 10000) / 10000,
+      valuationMultiplier: Math.round(nextMult * 10000) / 10000,
       momentumBias: Math.round(bias * 0.7 * 100) / 100,
       decayPerDay: clampVal(event.decayPerDay ?? 0.35, 0.05, 1),
       updatedAtDay: day,
@@ -788,10 +949,6 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return this.getStockValuation(symbol)!;
   }
 
-  /**
-   * 全市場消息（例：國安基金護盤）：一次套用到所有現貨。
-   * 恐慌指數只在最後扣一次，避免 18 檔各扣一次把恐慌直接歸零。
-   */
   private applyMarketWideNews(event: NewsEventInput): void {
     const day = this.getGameClock().tradingDay;
     const score = clampVal(event.sentimentScore, -1, 1);
@@ -799,11 +956,13 @@ export class LocalMarketAdapter implements IMarketAdapter {
     const bias = clampVal(event.momentumBias ?? score, -1, 1);
     for (const ctx of this.symbols.values()) {
       if (ctx.isFutures || ctx.isEtf) continue;
+      const prevMult = ctx.news.valuationMultiplier > 0 ? ctx.news.valuationMultiplier : 1;
+      const nextMult = clampVal(prevMult * (1 + impact), 0.4, 1.6);
       ctx.news = {
         symbol: ctx.symbol,
         headline: event.headline,
         sentimentScore: Math.round(score * 100) / 100,
-        valuationMultiplier: Math.round((1 + impact) * 10000) / 10000,
+        valuationMultiplier: Math.round(nextMult * 10000) / 10000,
         momentumBias: Math.round(bias * 0.7 * 100) / 100,
         decayPerDay: clampVal(event.decayPerDay ?? 0.35, 0.05, 1),
         updatedAtDay: day,
@@ -811,6 +970,15 @@ export class LocalMarketAdapter implements IMarketAdapter {
     }
     this.shiftFearIndex(-score * 5.0);
     this.marketRegime = clampVal(this.marketRegime + score * 0.25, -1, 1);
+  }
+
+  private computeForeignTargetPrice(ctx: SymbolContext): number {
+    if (ctx.isFutures || ctx.isEtf) return 0;
+    const sentimentScale = this.getMarketSentiment().valuationScale;
+    const combinedMult = ctx.news.valuationMultiplier * sentimentScale * this.recessionValuationScale;
+    const effectiveFairValue = Math.max(1, ctx.fundamental.intrinsicValue * combinedMult);
+    const newsShift = Math.max(-0.22, Math.min(0.25, ctx.news.sentimentScore * 0.18));
+    return TickSystem.snapPrice(Math.max(1, effectiveFairValue * (1.12 + newsShift)));
   }
 
   getStockValuation(symbol: string): StockValuationSummary | null {
@@ -825,7 +993,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
         : Math.max(0.01, ctx.fundamental.eps);
 
     const sentimentScale = this.getMarketSentiment().valuationScale;
-    const combinedMult = ctx.news.valuationMultiplier * sentimentScale;
+    const combinedMult = ctx.news.valuationMultiplier * sentimentScale * this.recessionValuationScale;
 
     const effectiveFairValue = TickSystem.snapPrice(
       Math.max(1, ctx.fundamental.intrinsicValue * combinedMult)
@@ -836,6 +1004,13 @@ export class LocalMarketAdapter implements IMarketAdapter {
     const fairValueHigh = TickSystem.snapPrice(
       Math.max(fairValueLow + 1, baseUnit * ctx.fundamental.maxMultiple * combinedMult)
     );
+
+    const foreignTargetPrice =
+      ctx.isEtf || ctx.isFutures
+        ? 0
+        : ctx.foreignTargetPrice > 0
+          ? ctx.foreignTargetPrice
+          : this.computeForeignTargetPrice(ctx);
 
     const currentMultiple = Math.round((lastPrice / baseUnit) * 100) / 100;
     const premiumPct =
@@ -851,11 +1026,12 @@ export class LocalMarketAdapter implements IMarketAdapter {
         : 0;
 
     return {
-      fundamental: structuredClone(ctx.fundamental),
-      news: structuredClone(ctx.news),
+      fundamental: { ...ctx.fundamental },
+      news: { ...ctx.news },
       effectiveFairValue,
       fairValueLow,
       fairValueHigh,
+      foreignTargetPrice,
       currentMultiple,
       premiumPct,
       marketCapBillion,
@@ -903,6 +1079,28 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return bucket;
   }
 
+  /** 開局依可重現 RNG 將非散戶、非期貨造市商之機構 AI 均勻分發至 3 國內 / 5 國外券商分點 */
+  private assignBrokerToBot(bot: BotProfile): void {
+    if (bot.id === this.marketMakerId || bot.group === 'RETAIL') return;
+
+    const isForeign = bot.group === 'FOREIGN';
+    const pool = isForeign ? this.foreignBrokerPool : this.domesticBrokerPool;
+    if (pool.length === 0) {
+      const source = isForeign ? FOREIGN_BROKER_IDS : DOMESTIC_BROKER_IDS;
+      pool.push(...source);
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(this.rng.next() * (i + 1));
+        const tmp = pool[i];
+        pool[i] = pool[j];
+        pool[j] = tmp;
+      }
+    }
+    const assigned = pool.pop();
+    if (assigned) {
+      this.botBrokerMap.set(bot.id, assigned);
+    }
+  }
+
   private archiveCurrentDailyFlowsToHistory(completedDay: number): void {
     if (completedDay <= 0) return;
     const snapshotBySymbol: Record<string, Record<ParticipantGroup, DailyFlowStat>> = {};
@@ -911,10 +1109,31 @@ export class LocalMarketAdapter implements IMarketAdapter {
     }
     this.flowHistoryByDay.set(completedDay, snapshotBySymbol);
 
+    const brokerSnapshotBySymbol: Record<string, Record<string, DailyBrokerBucket>> = {};
+    for (const [sym, accMap] of this.dailyAccountFlows.entries()) {
+      const ctx = this.symbols.get(sym);
+      if (!ctx || ctx.isFutures) continue;
+      const byBroker: Record<string, DailyBrokerBucket> = {};
+      for (const [accId, stat] of accMap.entries()) {
+        const brokerId = this.botBrokerMap.get(accId);
+        if (!brokerId) continue;
+        const b = (byBroker[brokerId] ??= { buyQty: 0, buyAmount: 0, sellQty: 0, sellAmount: 0 });
+        b.buyQty += stat.buyQty;
+        b.buyAmount += stat.buyAmount;
+        b.sellQty += stat.sellQty;
+        b.sellAmount += stat.sellAmount;
+      }
+      if (Object.keys(byBroker).length > 0) {
+        brokerSnapshotBySymbol[sym] = byBroker;
+      }
+    }
+    this.brokerFlowHistoryByDay.set(completedDay, brokerSnapshotBySymbol);
+
     while (this.flowHistoryByDay.size > LocalMarketAdapter.MAX_FLOW_HISTORY_DAYS) {
       const oldestDay = this.flowHistoryByDay.keys().next().value;
       if (oldestDay === undefined) break;
       this.flowHistoryByDay.delete(oldestDay);
+      this.brokerFlowHistoryByDay.delete(oldestDay);
     }
   }
 
@@ -924,6 +1143,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
   private resetAllDailyFlows(): void {
     this.dailyFlows.clear();
+    this.dailyAccountFlows.clear();
     this.initDailyFlowBucket(INDEX_SYMBOL);
     for (const secIdxSym of this.sectorIndices.keys()) {
       this.initDailyFlowBucket(secIdxSym);
@@ -944,6 +1164,21 @@ export class LocalMarketAdapter implements IMarketAdapter {
     symBucket[buyerGroup].buyAmount += grossAmount;
     symBucket[sellerGroup].sellQty += trade.quantity;
     symBucket[sellerGroup].sellAmount += grossAmount;
+
+    let accMap = this.dailyAccountFlows.get(trade.symbol);
+    if (!accMap) {
+      accMap = new Map();
+      this.dailyAccountFlows.set(trade.symbol, accMap);
+    }
+    const buyerStat = accMap.get(trade.buyerAccountId) ?? { buyQty: 0, sellQty: 0, buyAmount: 0, sellAmount: 0 };
+    buyerStat.buyQty += trade.quantity;
+    buyerStat.buyAmount += grossAmount;
+    accMap.set(trade.buyerAccountId, buyerStat);
+
+    const sellerStat = accMap.get(trade.sellerAccountId) ?? { buyQty: 0, sellQty: 0, buyAmount: 0, sellAmount: 0 };
+    sellerStat.sellQty += trade.quantity;
+    sellerStat.sellAmount += grossAmount;
+    accMap.set(trade.sellerAccountId, sellerStat);
 
     if (this.isFuturesSymbol(trade.symbol)) {
       return;
@@ -1010,12 +1245,107 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return this.formatFlowRowsFromBucket(symbol, this.dailyFlows.get(symbol));
   }
 
+  /** 取得指定個股／ETF 的 8 間券商分點買賣超排行（不含散戶、玩家與期貨造市商） */
+  getDailyBrokerFlows(symbol: string, day?: number): DailyBrokerFlowRow[] {
+    const ctx = this.symbols.get(symbol);
+    if (!ctx || ctx.isFutures) return [];
+
+    let bucketMap: Record<string, DailyBrokerBucket> | undefined;
+    if (day !== undefined) {
+      bucketMap = this.brokerFlowHistoryByDay.get(day)?.[symbol];
+    } else {
+      const accMap = this.dailyAccountFlows.get(symbol);
+      if (accMap) {
+        bucketMap = {};
+        for (const [accId, stat] of accMap.entries()) {
+          const brokerId = this.botBrokerMap.get(accId);
+          if (!brokerId) continue;
+          const b = (bucketMap[brokerId] ??= { buyQty: 0, buyAmount: 0, sellQty: 0, sellAmount: 0 });
+          b.buyQty += stat.buyQty;
+          b.buyAmount += stat.buyAmount;
+          b.sellQty += stat.sellQty;
+          b.sellAmount += stat.sellAmount;
+        }
+      }
+    }
+
+    return BROKER_BRANCHES.map((meta) => {
+      const s = bucketMap?.[meta.id] ?? { buyQty: 0, buyAmount: 0, sellQty: 0, sellAmount: 0 };
+      const avgBuyPrice = s.buyQty > 0 ? Math.round((s.buyAmount / (s.buyQty * 1000)) * 100) / 100 : 0;
+      const avgSellPrice = s.sellQty > 0 ? Math.round((s.sellAmount / (s.sellQty * 1000)) * 100) / 100 : 0;
+      return {
+        brokerId: meta.id,
+        name: meta.name,
+        region: meta.region,
+        buyQty: s.buyQty,
+        buyAmount: s.buyAmount,
+        avgBuyPrice,
+        sellQty: s.sellQty,
+        sellAmount: s.sellAmount,
+        avgSellPrice,
+        netQty: s.buyQty - s.sellQty,
+        netAmount: s.buyAmount - s.sellAmount,
+      };
+    }).sort((a, b) => {
+      if (b.netQty !== a.netQty) return b.netQty - a.netQty;
+      return b.buyQty + b.sellQty - (a.buyQty + a.sellQty);
+    });
+  }
+
+  getDailyAccountFlows(symbol?: string): Array<{
+    symbol: string;
+    accountId: string;
+    buyQty: number;
+    sellQty: number;
+    netQty: number;
+    buyAmount: number;
+    sellAmount: number;
+    netAmount: number;
+  }> {
+    const out: Array<{
+      symbol: string;
+      accountId: string;
+      buyQty: number;
+      sellQty: number;
+      netQty: number;
+      buyAmount: number;
+      sellAmount: number;
+      netAmount: number;
+    }> = [];
+    const targetSymbols = symbol ? [symbol] : Array.from(this.dailyAccountFlows.keys());
+    for (const sym of targetSymbols) {
+      const accMap = this.dailyAccountFlows.get(sym);
+      if (!accMap) continue;
+      for (const [accountId, s] of accMap.entries()) {
+        out.push({
+          symbol: sym,
+          accountId,
+          buyQty: s.buyQty,
+          sellQty: s.sellQty,
+          netQty: s.buyQty - s.sellQty,
+          buyAmount: s.buyAmount,
+          sellAmount: s.sellAmount,
+          netAmount: s.buyAmount - s.sellAmount,
+        });
+      }
+    }
+    return out;
+  }
+
+  getAccountDailyNetAmount(accountId: string): number {
+    let net = 0;
+    for (const accMap of this.dailyAccountFlows.values()) {
+      const s = accMap.get(accountId);
+      if (s) net += s.buyAmount - s.sellAmount;
+    }
+    return net;
+  }
+
   private recomputeAllIndexBaseCaps(): void {
     let totalCap = 0;
     const sectorCaps = new Map<SectorId, number>();
 
     for (const ctx of this.symbols.values()) {
-      // ETF 的市值由成分股衍生，計入會讓大盤重複加權（老大 12-09 定）。
       if (ctx.isFutures || ctx.isEtf) continue;
       const cap = ctx.engine.getRefPrice() * ctx.weightLots;
       totalCap += cap;
@@ -1032,7 +1362,6 @@ export class LocalMarketAdapter implements IMarketAdapter {
     }
   }
 
-  /** 目前全市場現貨總市值（排除期貨與 ETF）。 */
   private calcCurrentIndexCap(): number {
     let currentCap = 0;
     for (const ctx of this.symbols.values()) {
@@ -1085,13 +1414,27 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
   private onComponentTrade(trade: Trade): void {
     if (this.isFuturesSymbol(trade.symbol)) return;
-    // ETF 不進指數，也不該污染板塊指數的成交紀錄。
     if (this.isEtfSymbol(trade.symbol)) return;
+
+    const turnoverBillion = (trade.price * trade.quantity) / 100_000;
+    const symCtx = this.symbols.get(trade.symbol);
+
+    if (this.suppressIndexCandleUpdates) {
+      this.batchAuctionIndexTurnover += turnoverBillion;
+      this.batchAuctionLastTrade = trade;
+      if (symCtx) {
+        const prev = this.batchAuctionSectorTurnover.get(symCtx.sector);
+        this.batchAuctionSectorTurnover.set(symCtx.sector, {
+          turnover: (prev?.turnover ?? 0) + turnoverBillion,
+          trade,
+        });
+      }
+      return;
+    }
 
     const newIndex = this.calcCurrentIndexPoints();
     this.indexLastPoints = newIndex;
     const { dayIndex, intradayMinute } = this.getCurrentMarketClock();
-    const turnoverBillion = (trade.price * trade.quantity) / 100_000;
 
     this.indexAggregator.onTradeWithMarketClock(
       {
@@ -1104,7 +1447,6 @@ export class LocalMarketAdapter implements IMarketAdapter {
       intradayMinute
     );
 
-    const symCtx = this.symbols.get(trade.symbol);
     if (symCtx) {
       const secIdxSym = this.sectorIdToIndexSym.get(symCtx.sector);
       const secCtx = secIdxSym ? this.sectorIndices.get(secIdxSym) : undefined;
@@ -1157,11 +1499,34 @@ export class LocalMarketAdapter implements IMarketAdapter {
         this.untrackAccountOrder(sellOrder.accountId, sellOrder.id);
       }
       this.recordDailyFlow(trade);
+      this.recordDailyPriceVolume(symbol, trade);
       const { dayIndex, intradayMinute } = this.getCurrentMarketClock();
       aggregator.onTradeWithMarketClock(trade, dayIndex, intradayMinute);
       this.onComponentTrade(trade);
-      void symbol;
     });
+  }
+
+  private recordDailyPriceVolume(symbol: string, trade: Trade): void {
+    const ctx = this.symbols.get(symbol);
+    if (!ctx) return;
+    let row = ctx.dailyPriceVolumes.get(trade.price);
+    if (!row) {
+      row = { price: trade.price, totalQty: 0, buyQty: 0, sellQty: 0, neutralQty: 0 };
+      ctx.dailyPriceVolumes.set(trade.price, row);
+    }
+    row.totalQty += trade.quantity;
+    if (trade.aggressorSide === 'BUY') row.buyQty += trade.quantity;
+    else if (trade.aggressorSide === 'SELL') row.sellQty += trade.quantity;
+    else row.neutralQty += trade.quantity;
+  }
+
+  getDailyPriceVolumeDistribution(symbol: string): PriceVolumeLevel[] {
+    if (this.isIndexSymbol(symbol)) return [];
+    const ctx = this.symbols.get(symbol);
+    if (!ctx) return [];
+    return Array.from(ctx.dailyPriceVolumes.values())
+      .map((r) => ({ ...r }))
+      .sort((a, b) => b.price - a.price);
   }
 
   isIndexSymbol(symbol: string): boolean {
@@ -1172,16 +1537,11 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return this.sectorIndices.has(symbol);
   }
 
-  /** 是否在集合競價（開盤／收盤試撮）時段。 */
   isCallAuctionSession(): boolean {
     const session = this.getGameClock().session;
     return session === 'PRE_OPEN' || session === 'PRE_CLOSE';
   }
 
-  /**
-   * `includeSimulated`＝試撮時把 `lastPoints` 換成「依各股試撮模擬價算出的指數」。
-   * 只用於顯示與 ETF 錨點，不動 `indexLastPoints`／K 線。
-   */
   getIndexQuote(symbol = INDEX_SYMBOL, includeSimulated = false): {
     symbol: string;
     name: string;
@@ -1281,12 +1641,6 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return { dayIndex: info.dayIndex, intradayMinute: CandleAggregator.TRADING_MINUTES_PER_DAY };
   }
 
-  /**
-   * 國安基金護盤（老大 12-09 二次定）：看最近 15 個交易日的峰值，回落 ≥20% 就啟動一次。
-   * 舊版看開局以來的歷史高點、還要連 3 天都在 -20% 以下，金融海嘯跌十幾 % 就反彈，
-   * 永遠等不到第 3 天，所以乾脆改成「15 天內峰值 -20%」立即觸發。
-   * 回落收斂到 10% 以內才會重新武裝，同一波崩跌只救一次。
-   */
   private checkNationalFundStabilization(newDay: number): string | null {
     const current = this.calcCurrentIndexPoints();
     const last = this.indexCloseHistory[this.indexCloseHistory.length - 1];
@@ -1302,8 +1656,9 @@ export class LocalMarketAdapter implements IMarketAdapter {
     else this.indexDeepDrawdownDays = 0;
     if (drawdown < 0.1) this.nationalFundArmed = true;
 
-    if (newDay <= 1 || !this.nationalFundArmed || drawdown < 0.2) return null;
+    if (newDay <= 1 || !this.nationalFundArmed || drawdown < 0.2 || newDay - this.lastNationalFundDay < 50) return null;
     this.nationalFundArmed = false;
+    this.lastNationalFundDay = newDay;
 
     const pct = (drawdown * 100).toFixed(1);
     const headline = `【國安基金】台股自 15 日內高點回落 ${pct}%，國安基金宣布啟動護盤、授權 5,000 億元進場穩定市場`;
@@ -1318,6 +1673,237 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return headline;
   }
 
+  private pickMacroRateTemplate(newDay: number): MacroNewsTemplate {
+    let weights: Record<MacroRateType, number>;
+    if (this.middleEastWarActive && !this.middleEastWarFirstHikeDone) {
+      this.middleEastWarFirstHikeDone = true;
+      weights = { HIKE_1: 70, HIKE_2: 25, HIKE_3: 5, HOLD: 0, CUT_1: 0, CUT_2: 0, CUT_3: 0 };
+    } else if (this.middleEastWarActive) {
+      weights = { HIKE_1: 40, HIKE_2: 15, HIKE_3: 5, HOLD: 40, CUT_1: 0, CUT_2: 0, CUT_3: 0 };
+    } else if (this.rateCycleType === 'HIKE' && newDay <= this.rateCycleUntilDay) {
+      weights = { HIKE_1: 40, HIKE_2: 10, HIKE_3: 5, HOLD: 30, CUT_1: 15, CUT_2: 0, CUT_3: 0 };
+    } else if (this.rateCycleType === 'CUT' && newDay <= this.rateCycleUntilDay) {
+      weights = { HIKE_1: 15, HIKE_2: 0, HIKE_3: 0, HOLD: 30, CUT_1: 40, CUT_2: 10, CUT_3: 5 };
+    } else {
+      weights = { HIKE_1: 30, HIKE_2: 5, HIKE_3: 0, HOLD: 30, CUT_1: 30, CUT_2: 5, CUT_3: 0 };
+    }
+
+    let totalWeight = 0;
+    for (const tpl of MACRO_RATE_TEMPLATES) {
+      totalWeight += weights[tpl.type] ?? 0;
+    }
+    let roll = this.rng.next() * Math.max(1, totalWeight);
+    for (const tpl of MACRO_RATE_TEMPLATES) {
+      roll -= weights[tpl.type] ?? 0;
+      if (roll <= 0) return tpl;
+    }
+    return MACRO_RATE_TEMPLATES[3] ?? MACRO_RATE_TEMPLATES[0];
+  }
+
+  private applyMacroRateDecision(newDay: number, prefix = '', overrideType?: MacroRateType): string {
+    const tpl = overrideType
+      ? (MACRO_RATE_TEMPLATES.find((t) => t.type === overrideType) ?? this.pickMacroRateTemplate(newDay))
+      : this.pickMacroRateTemplate(newDay);
+    const headline = prefix ? `${prefix}${tpl.headline.replace(/^【央行決議】/, '')}` : tpl.headline;
+    for (const [symbol, ctx] of this.symbols.entries()) {
+      if (ctx.isFutures || ctx.isEtf) continue;
+      const impactPct =
+        ctx.sector === 'FINANCE'
+          ? tpl.financeImpactPct
+          : ctx.sector === 'SHIPPING'
+            ? tpl.shippingImpactPct
+            : tpl.techImpactPct;
+
+      const stockSentiment = clampVal(impactPct * 10, -1, 1);
+      this.applyNewsEvent(symbol, {
+        headline,
+        sentimentScore: stockSentiment,
+        valuationImpactPct: impactPct,
+        decayPerDay: 0.25,
+      });
+    }
+    this.pushNewsFeed('MACRO', '總經利率', headline, tpl.sentiment, '08:30:00');
+    return headline;
+  }
+
+  private startMiddleEastWar(day: number): string {
+    this.middleEastWarActive = true;
+    this.middleEastWarStartDay = day;
+    this.middleEastWarFirstHikeDone = false;
+    this.lastMiddleEastWarDay = day;
+    this.lastMacroThemeDay = day;
+    const warHeadline =
+      '【地緣危機】中東戰事爆發！全球避險情緒急升、油價飆漲，航運股因繞道運價大漲逆勢受惠';
+    for (const [symbol, ctx] of this.symbols.entries()) {
+      if (ctx.isFutures || ctx.isEtf) continue;
+      const isShipping = ctx.sector === 'SHIPPING';
+      this.applyNewsEvent(symbol, {
+        headline: warHeadline,
+        sentimentScore: isShipping ? 0.65 : -0.73,
+        valuationImpactPct: isShipping ? 0.08 : -0.07,
+        momentumBias: isShipping ? 0.65 : -0.73,
+        decayPerDay: 0.18,
+      });
+    }
+    this.pushNewsFeed('MACRO', '地緣政治', warHeadline, -0.73, '08:30:00');
+    return warHeadline;
+  }
+
+  private endMiddleEastWar(): string {
+    this.middleEastWarActive = false;
+    const peaceHeadline =
+      '【中東停火】中東各方達成停火協議！全球風險偏好強勢回溫，航運運價利多出盡回吐';
+    for (const [symbol, ctx] of this.symbols.entries()) {
+      if (ctx.isFutures || ctx.isEtf) continue;
+      const isShipping = ctx.sector === 'SHIPPING';
+      this.applyNewsEvent(symbol, {
+        headline: peaceHeadline,
+        sentimentScore: isShipping ? -0.65 : 0.95,
+        valuationImpactPct: isShipping ? -0.08 : 0.07,
+        momentumBias: isShipping ? -0.65 : 0.85,
+        decayPerDay: 0.22,
+      });
+    }
+    this.pushNewsFeed('MACRO', '地緣政治', peaceHeadline, 0.95, '08:30:00');
+    return peaceHeadline;
+  }
+
+  private startRateCycle(type: 'HIKE' | 'CUT', day: number): string {
+    this.rateCycleType = type;
+    this.rateCycleUntilDay = day + 60;
+    if (type === 'HIKE') this.lastHikeCycleDay = day;
+    else this.lastCutCycleDay = day;
+    this.lastMacroThemeDay = day;
+    const cycleHeadline =
+      type === 'HIKE'
+        ? '【利率週期】通膨壓力升溫，市場正式進入「升息循環」（預計維持 60 天）'
+        : '【利率週期】經濟趨緩轉向寬鬆，市場正式進入「降息循環」（預計維持 60 天）';
+    this.pushNewsFeed('MACRO', '總經利率', cycleHeadline, type === 'HIKE' ? -0.25 : 0.35, '08:30:00');
+    return cycleHeadline;
+  }
+
+  triggerMiddleEastWar(): string {
+    return this.startMiddleEastWar(this.getGameClock().tradingDay);
+  }
+
+  triggerMiddleEastPeace(): string {
+    return this.endMiddleEastWar();
+  }
+
+  triggerRateCycle(type: 'HIKE' | 'CUT'): string {
+    return this.startRateCycle(type, this.getGameClock().tradingDay);
+  }
+
+  triggerMacroRateDecision(rateType?: MacroRateType): string {
+    return this.applyMacroRateDecision(this.getGameClock().tradingDay, '', rateType);
+  }
+
+  private startSuperCycle(day: number, targetSymbol?: string): string | null {
+    const candidates = ['1010', '1013', '1015', '1018'].filter((sym) => this.symbols.has(sym));
+    if (candidates.length === 0) return null;
+    const cleanTarget = targetSymbol !== undefined ? String(targetSymbol).trim() : undefined;
+    const sym = cleanTarget && this.symbols.has(cleanTarget)
+      ? cleanTarget
+      : candidates[Math.floor(this.rng.next() * candidates.length)];
+    const ctx = this.symbols.get(sym)!;
+    this.superCycleSymbol = sym;
+    this.superCyclePhase = 'BOOM';
+    this.superCycleNextStepDay = day;
+    this.superCycleBoomEndDay = day + 16;
+    this.superCycleBustEndDay = day + 32;
+    this.lastSuperCycleDay = day;
+    const headline = `【產業動向】${sym} ${ctx.name} 上游傳減產調節，庫存去化接近尾聲、急單浮現`;
+    this.applySuperCycleStep(ctx, 'BOOM', day, headline);
+    this.superCycleNextStepDay = day + 4;
+    return headline;
+  }
+
+  private applySuperCycleStep(
+    ctx: SymbolContext,
+    phase: 'BOOM' | 'BUST',
+    stepDay = this.getGameClock().tradingDay,
+    customHeadline?: string
+  ): void {
+    const isBoom = phase === 'BOOM';
+    const isInitialBottom = isBoom && Boolean(customHeadline);
+    const isPeakWarning = isBoom && !isInitialBottom && stepDay >= this.superCycleBoomEndDay - 4;
+    const isEarlySoftening = !isBoom && stepDay <= this.superCycleBoomEndDay + 2;
+
+    let factor = 1.0;
+    let sentimentScore = 0;
+    let valuationImpactPct = 0;
+    let momentumBias = 0;
+    let headline = customHeadline ?? '';
+
+    if (isInitialBottom) {
+      const pct = 0.08 + this.rng.next() * 0.04;
+      factor = 1 + pct;
+      sentimentScore = 0.42;
+      valuationImpactPct = 0.04;
+      momentumBias = 0.42;
+    } else if (isPeakWarning) {
+      factor = 1.0;
+      sentimentScore = 0.12;
+      valuationImpactPct = 0;
+      momentumBias = 0.05;
+      headline = `【市場焦點】${ctx.symbol} ${ctx.name} 單月接單續創新高，公司啟動新一波擴產計畫`;
+    } else if (isBoom) {
+      const pct = 0.15 + this.rng.next() * 0.10;
+      const ratio = (pct - 0.15) / 0.10;
+      factor = 1 + pct;
+      sentimentScore = Math.round((0.65 + ratio * 0.23) * 100) / 100;
+      valuationImpactPct = Math.round((0.06 + ratio * 0.04) * 1000) / 1000;
+      momentumBias = Math.round((0.62 + ratio * 0.23) * 100) / 100;
+      const pctLabel = Math.round(pct * 100);
+      headline =
+        this.rng.next() < 0.5
+          ? `【供應鏈快訊】${ctx.symbol} ${ctx.name} 合約報價調漲 +${pctLabel}%！產線滿載追單不斷`
+          : `【產業急報】${ctx.symbol} ${ctx.name} 終端缺貨延燒，現貨與合約報價再揚 +${pctLabel}%`;
+    } else if (isEarlySoftening) {
+      const dropPct = 0.12 + this.rng.next() * 0.04;
+      factor = 1 - dropPct;
+      sentimentScore = -0.48;
+      valuationImpactPct = -0.05;
+      momentumBias = -0.45;
+      headline = `【產業觀察】${ctx.symbol} ${ctx.name} 現貨報價出現鬆動，部分下游客戶調整拉貨節奏`;
+    } else {
+      const dropPct = 0.15 + this.rng.next() * 0.08;
+      const ratio = (dropPct - 0.15) / 0.08;
+      factor = 1 - dropPct;
+      sentimentScore = -Math.round((0.68 + ratio * 0.18) * 100) / 100;
+      valuationImpactPct = -Math.round((0.07 + ratio * 0.03) * 1000) / 1000;
+      momentumBias = -Math.round((0.65 + ratio * 0.18) * 100) / 100;
+      headline =
+        this.rng.next() < 0.5
+          ? `【研究報告】${ctx.symbol} ${ctx.name} 新增產能陸續開出，法人重新下修後續展望`
+          : `【產業追蹤】${ctx.symbol} ${ctx.name} 旺季拉貨不如預期，通路庫存水位再度攀升`;
+    }
+
+    if (factor !== 1.0) {
+      if (ctx.fundamental.model === 'PB') {
+        ctx.fundamental.bvps = Math.max(1, Math.round(ctx.fundamental.bvps * factor * 100) / 100);
+      } else {
+        ctx.fundamental.eps = Math.max(0.1, Math.round(ctx.fundamental.eps * factor * 100) / 100);
+      }
+      ctx.fundamental.intrinsicValue = this.calcIntrinsicValue(ctx.fundamental);
+    }
+
+    this.applyNewsEvent(ctx.symbol, {
+      headline,
+      sentimentScore,
+      valuationImpactPct,
+      momentumBias,
+      decayPerDay: 0.22,
+    });
+    ctx.foreignTargetPrice = this.computeForeignTargetPrice(ctx);
+    ctx.foreignTargetUpdatedDay = this.getGameClock().tradingDay;
+    this.pushNewsFeed('SECTOR', `${ctx.symbol} ${ctx.name}`, headline, sentimentScore, '08:30:00');
+  }
+
+  triggerSuperCycle(symbol?: string): string {
+    return this.startSuperCycle(this.getGameClock().tradingDay, symbol) ?? '無法啟動超級循環';
+  }
+
   private triggerScheduledDayEvents(newDay: number): string[] {
     const alerts: string[] = [];
 
@@ -1329,12 +1915,16 @@ export class LocalMarketAdapter implements IMarketAdapter {
       let missCount = 0;
       const highlights: string[] = [];
 
+      const inRecession = newDay <= this.recessionUntilTradingDay;
       for (const [symbol, ctx] of this.symbols.entries()) {
         if (ctx.isFutures || ctx.isEtf) continue;
         const beforeVal = this.getStockValuation(symbol)!;
         const prePremiumPct = beforeVal.premiumPct;
 
-        const surprisePct = (this.rng.next() - 0.42) * 0.25;
+        let surprisePct = (this.rng.next() - 0.42) * 0.25;
+        if (inRecession) {
+          surprisePct = surprisePct < 0 ? surprisePct * 1.5 : surprisePct * 0.75;
+        }
         const permFactor = 1 + surprisePct * 0.55;
 
         if (ctx.fundamental.model === 'PB') {
@@ -1353,7 +1943,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
         }
 
         const sentiment = clampVal(effectiveSurprise * 5.5, -1, 1);
-        const impactPct = clampVal(effectiveSurprise * 0.85, -0.18, 0.22);
+        const impactPct = clampVal(effectiveSurprise * 0.85, inRecession ? -0.27 : -0.18, 0.22);
         const pctDisplay = `${surprisePct >= 0 ? '+' : ''}${(surprisePct * 100).toFixed(1)}%`;
         const tag = surprisePct >= 0.02 ? '優於預期' : surprisePct <= -0.02 ? '低於預期' : '符合預期';
         const headline = `【Day ${newDay} 營收快報】${symbol} ${ctx.name} 單月營收表現${tag}（驚喜度 ${pctDisplay}）${exhaustedNote}`;
@@ -1383,16 +1973,22 @@ export class LocalMarketAdapter implements IMarketAdapter {
       let qBeat = 0;
       let qMiss = 0;
       const qHighlights: string[] = [];
+      const inRecession = newDay <= this.recessionUntilTradingDay;
 
       for (const [symbol, ctx] of this.symbols.entries()) {
         if (ctx.isFutures || ctx.isEtf) continue;
         const history = ctx.reportSurprises ?? [];
         const pastAvg = history.length > 0 ? history.reduce((sum, v) => sum + v, 0) / history.length : 0;
-        // 前面兩次財報開得越好，這次偏多的機率越高（10%～90%）。
-        const upProb = clampVal(0.5 + pastAvg * 6, 0.1, 0.9);
+
+        let upProb = clampVal(0.5 + pastAvg * 6, 0.1, 0.9);
+        if (inRecession) {
+          // 經濟衰退期間，季報開爛機率翻倍（偏空機率乘以 2）
+          const missProb = clampVal((1 - upProb) * 2, 0.1, 0.95);
+          upProb = 1 - missProb;
+        }
         const up = this.rng.next() < upProb;
-        // 季報幅度 5%～20%，越大機率越低（u^3：>15% 約 13%、>18% 約 5%）。
-        const magnitude = 0.05 + 0.15 * Math.pow(this.rng.next(), 3);
+        const rawMagnitude = 0.05 + 0.15 * Math.pow(this.rng.next(), 3);
+        const magnitude = inRecession ? (up ? rawMagnitude * 0.75 : rawMagnitude * 1.5) : rawMagnitude;
         const signedPct = up ? magnitude : -magnitude;
         const permFactor = 1 + signedPct;
 
@@ -1405,7 +2001,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
         ctx.reportSurprises = [...history, signedPct].slice(-2);
 
         const sentiment = clampVal(signedPct * 4.2, -1, 1);
-        const impactPct = clampVal(signedPct * 0.9, -0.25, 0.25);
+        const impactPct = clampVal(signedPct * 0.9, inRecession ? -0.35 : -0.25, 0.25);
         const metric = ctx.fundamental.model === 'PB' ? '每股淨值' : '單季 EPS';
         const pctDisplay = `${up ? '+' : '-'}${(magnitude * 100).toFixed(1)}%`;
         const headline = `【Day ${newDay} 季報】${symbol} ${ctx.name} ${metric} ${pctDisplay}（${up ? '優於' : '低於'}市場預期）`;
@@ -1430,27 +2026,138 @@ export class LocalMarketAdapter implements IMarketAdapter {
       alerts.push(qSummary);
     }
 
-    if (newDay > 1 && newDay % 30 === 0) {
-      const tpl = MACRO_RATE_TEMPLATES[Math.floor(this.rng.next() * MACRO_RATE_TEMPLATES.length)];
-      for (const [symbol, ctx] of this.symbols.entries()) {
-        if (ctx.isFutures || ctx.isEtf) continue;
-        const impactPct =
-          ctx.sector === 'FINANCE'
-            ? tpl.financeImpactPct
-            : ctx.sector === 'SHIPPING'
-              ? tpl.shippingImpactPct
-              : tpl.techImpactPct;
+    if (newDay > 1) {
+      // 1) 中東戰事突發與停火狀態機（每日 0.7% 發動，100 天冷卻且與升降息循環每 100 天三選一）
+      const canTriggerMacroTheme = newDay - this.lastMacroThemeDay >= 100;
+      if (this.middleEastWarActive) {
+        const warDays = newDay - this.middleEastWarStartDay;
+        const endProb = warDays >= 6 ? Math.min(0.12, (warDays - 5) * 0.0028) : 0;
+        if (endProb > 0 && this.rng.next() < endProb) {
+          alerts.push(this.endMiddleEastWar());
+        }
+      } else if (
+        canTriggerMacroTheme &&
+        newDay - this.lastMiddleEastWarDay >= 100 &&
+        this.rng.next() < 0.007
+      ) {
+        alerts.push(this.startMiddleEastWar(newDay));
+      }
 
-        const stockSentiment = clampVal(impactPct * 10, -1, 1);
-        this.applyNewsEvent(symbol, {
-          headline: tpl.headline,
-          sentimentScore: stockSentiment,
-          valuationImpactPct: impactPct,
+      // 2) 升息循環 / 降息循環（各 1% 機率啟動，維持 60 天，100 天冷卻且與戰事每 100 天三選一）
+      if (this.rateCycleType && newDay > this.rateCycleUntilDay) {
+        this.rateCycleType = null;
+      }
+      if (!this.rateCycleType && newDay - this.lastMacroThemeDay >= 100) {
+        const canHike = newDay - this.lastHikeCycleDay >= 100;
+        const canCut = newDay - this.lastCutCycleDay >= 100;
+        const cycleRoll = this.rng.next();
+        if (canHike && cycleRoll < 0.007) {
+          alerts.push(this.startRateCycle('HIKE', newDay));
+        } else if (canCut && cycleRoll >= 0.007 && cycleRoll < 0.014) {
+          alerts.push(this.startRateCycle('CUT', newDay));
+        }
+      }
+
+      // 3) 戰爭爆發第 3 天若尚未開過戰時會議，加開緊急戰時央行決議（必升息 70/25/5）
+      if (
+        this.middleEastWarActive &&
+        !this.middleEastWarFirstHikeDone &&
+        newDay - this.middleEastWarStartDay >= 3 &&
+        newDay % 30 !== 0
+      ) {
+        alerts.push(this.applyMacroRateDecision(newDay, '【緊急戰時央行會議】'));
+      }
+
+      // 4) 缺貨漲價超級循環（1010 / 1013 / 1015 / 1018，每日 0.8% 啟動、80 天冷卻；先 16 天連漲再 16 天反轉腰斬）
+      if (this.superCycleSymbol && this.superCyclePhase) {
+        const scCtx = this.symbols.get(this.superCycleSymbol);
+        if (!scCtx || newDay > this.superCycleBustEndDay) {
+          this.superCycleSymbol = null;
+          this.superCyclePhase = null;
+        } else {
+          if (this.superCyclePhase === 'BOOM' && newDay >= this.superCycleBoomEndDay) {
+            this.superCyclePhase = 'BUST';
+            this.superCycleNextStepDay = newDay;
+          }
+          if (newDay >= this.superCycleNextStepDay) {
+            this.applySuperCycleStep(scCtx, this.superCyclePhase, newDay);
+            this.superCycleNextStepDay = newDay + 4;
+          }
+        }
+      } else if (newDay - this.lastSuperCycleDay >= 80 && this.rng.next() < 0.008) {
+        const scHeadline = this.startSuperCycle(newDay);
+        if (scHeadline) alerts.push(scHeadline);
+      }
+
+      // 5) 外資券商調升／調降評等（每日 4% 機率：調整 EPS/BVPS 並即時重算外資目標價）
+      const spotList: SymbolContext[] = [];
+      for (const ctx of this.symbols.values()) {
+        if (!ctx.isFutures && !ctx.isEtf) spotList.push(ctx);
+      }
+      if (spotList.length > 0 && this.rng.next() < 0.04) {
+        const target = spotList[Math.floor(this.rng.next() * spotList.length)];
+        const isUpgrade = this.rng.next() < 0.55;
+        const mag = 0.04 + this.rng.next() * 0.04;
+        const factor = isUpgrade ? 1 + mag : 1 - mag;
+        if (target.fundamental.model === 'PB') {
+          target.fundamental.bvps = Math.max(1, Math.round(target.fundamental.bvps * factor * 100) / 100);
+        } else {
+          target.fundamental.eps = Math.max(0.1, Math.round(target.fundamental.eps * factor * 100) / 100);
+        }
+        target.fundamental.intrinsicValue = this.calcIntrinsicValue(target.fundamental);
+        const headline = isUpgrade
+          ? `【外資調評】美系外資調升 ${target.symbol} ${target.name} 評等至「優於大盤」，同步上調目標價`
+          : `【外資調評】歐系外資下修 ${target.symbol} ${target.name} 獲利預估，調降評等與目標價`;
+        this.applyNewsEvent(target.symbol, {
+          headline,
+          sentimentScore: isUpgrade ? 0.55 : -0.55,
+          valuationImpactPct: isUpgrade ? 0.05 : -0.05,
+          momentumBias: isUpgrade ? 0.55 : -0.55,
           decayPerDay: 0.25,
         });
+        target.foreignTargetPrice = this.computeForeignTargetPrice(target);
+        target.foreignTargetUpdatedDay = newDay;
+        this.pushNewsFeed('FLASH', `${target.symbol} ${target.name}`, headline, isUpgrade ? 0.55 : -0.55, '08:30:00');
       }
-      this.pushNewsFeed('MACRO', '總經利率', tpl.headline, tpl.sentiment, '08:30:00');
-      alerts.push(tpl.headline);
+
+      // 6) 庫藏股護盤／現金增資稀釋（每日 3% 機率：低估股易庫藏股、高估股易現增）
+      if (spotList.length > 0 && this.rng.next() < 0.03) {
+        const undervalued = spotList.filter((c) => {
+          const v = this.getStockValuation(c.symbol);
+          return v && v.premiumPct < -5;
+        });
+        const overvalued = spotList.filter((c) => {
+          const v = this.getStockValuation(c.symbol);
+          return v && v.premiumPct > 10;
+        });
+        if (undervalued.length > 0 && (overvalued.length === 0 || this.rng.next() < 0.55)) {
+          const target = undervalued[Math.floor(this.rng.next() * undervalued.length)];
+          const headline = `【庫藏股護盤】${target.symbol} ${target.name} 董事會決議買回庫藏股維護股東權益`;
+          this.applyNewsEvent(target.symbol, {
+            headline,
+            sentimentScore: 0.50,
+            valuationImpactPct: 0.04,
+            momentumBias: 0.50,
+            decayPerDay: 0.25,
+          });
+          this.pushNewsFeed('FLASH', `${target.symbol} ${target.name}`, headline, 0.50, '08:30:00');
+        } else if (overvalued.length > 0) {
+          const target = overvalued[Math.floor(this.rng.next() * overvalued.length)];
+          const headline = `【現金增資】${target.symbol} ${target.name} 宣布辦理大型現金增資擴充產能，短線股本稀釋承壓`;
+          this.applyNewsEvent(target.symbol, {
+            headline,
+            sentimentScore: -0.40,
+            valuationImpactPct: -0.04,
+            momentumBias: -0.40,
+            decayPerDay: 0.28,
+          });
+          this.pushNewsFeed('FLASH', `${target.symbol} ${target.name}`, headline, -0.40, '08:30:00');
+        }
+      }
+    }
+
+    if (newDay > 1 && newDay % 30 === 0) {
+      alerts.push(this.applyMacroRateDecision(newDay));
     }
 
     return alerts;
@@ -1466,7 +2173,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     if (this.flashRolledDay !== tradingDay) {
       this.flashRolledDay = tradingDay;
       this.flashTriggerMinute =
-        this.rng.next() < 0.13 ? 10 + Math.floor(this.rng.next() * 210) : -1;
+        this.rng.next() < 0.30 ? 10 + Math.floor(this.rng.next() * 210) : -1;
     }
 
     if (this.flashTriggerMinute >= 0 && intradayMinute >= this.flashTriggerMinute) {
@@ -1488,7 +2195,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     if (this.sectorRolledDay !== tradingDay) {
       this.sectorRolledDay = tradingDay;
       this.sectorTriggerMinute =
-        this.rng.next() < 0.08 ? 15 + Math.floor(this.rng.next() * 200) : -1;
+        this.rng.next() < 0.20 ? 15 + Math.floor(this.rng.next() * 200) : -1;
     }
 
     if (this.sectorTriggerMinute >= 0 && intradayMinute >= this.sectorTriggerMinute) {
@@ -1685,22 +2392,75 @@ export class LocalMarketAdapter implements IMarketAdapter {
   private syncEnginesToSession(nextSession: MarketSession, prevSession?: MarketSession): void {
     this.lastAppliedSession = nextSession;
     const simNow = this.getSimTimestamp();
+    const isBatchAuction =
+      (nextSession === 'TRADING' && prevSession === 'PRE_OPEN') ||
+      (nextSession === 'CLOSED' && prevSession === 'PRE_CLOSE');
 
-    for (const ctx of this.symbols.values()) {
-      if (nextSession === 'PRE_OPEN' || nextSession === 'PRE_CLOSE') {
-        ctx.engine.setCallAuctionMode(true);
-      } else if (nextSession === 'TRADING') {
-        if (prevSession === 'PRE_OPEN' || ctx.engine.isCallAuctionMode()) {
-          ctx.engine.executeCallAuction(simNow);
-        } else {
-          ctx.engine.setCallAuctionMode(false);
+    if (isBatchAuction) {
+      this.suppressIndexCandleUpdates = true;
+      this.batchAuctionIndexTurnover = 0;
+      this.batchAuctionLastTrade = null;
+      this.batchAuctionSectorTurnover.clear();
+    }
+
+    try {
+      for (const ctx of this.symbols.values()) {
+        if (nextSession === 'PRE_OPEN' || nextSession === 'PRE_CLOSE') {
+          ctx.engine.setCallAuctionMode(true);
+        } else if (nextSession === 'TRADING') {
+          if (prevSession === 'PRE_OPEN' || ctx.engine.isCallAuctionMode()) {
+            ctx.engine.executeCallAuction(simNow);
+          } else {
+            ctx.engine.setCallAuctionMode(false);
+          }
+        } else if (nextSession === 'CLOSED') {
+          if (prevSession === 'PRE_CLOSE' || ctx.engine.isCallAuctionMode()) {
+            ctx.engine.executeCallAuction(simNow);
+          } else {
+            ctx.engine.setCallAuctionMode(false);
+          }
         }
-      } else if (nextSession === 'CLOSED') {
-        if (prevSession === 'PRE_CLOSE' || ctx.engine.isCallAuctionMode()) {
-          ctx.engine.executeCallAuction(simNow);
-        } else {
-          ctx.engine.setCallAuctionMode(false);
+      }
+    } finally {
+      if (isBatchAuction) {
+        this.suppressIndexCandleUpdates = false;
+        const { dayIndex, intradayMinute } = this.getCurrentMarketClock();
+
+        if (this.batchAuctionLastTrade) {
+          const newIndex = this.calcCurrentIndexPoints();
+          this.indexLastPoints = newIndex;
+          this.indexAggregator.onTradeWithMarketClock(
+            {
+              ...this.batchAuctionLastTrade,
+              symbol: INDEX_SYMBOL,
+              price: newIndex,
+              quantity: this.batchAuctionIndexTurnover,
+            },
+            dayIndex,
+            intradayMinute
+          );
         }
+
+        for (const [sector, info] of this.batchAuctionSectorTurnover.entries()) {
+          const secIdxSym = this.sectorIdToIndexSym.get(sector);
+          const secCtx = secIdxSym ? this.sectorIndices.get(secIdxSym) : undefined;
+          if (secCtx) {
+            const newSecPts = this.calcCurrentSectorPoints(sector);
+            secCtx.lastPoints = newSecPts;
+            secCtx.aggregator.onTradeWithMarketClock(
+              {
+                ...info.trade,
+                symbol: secCtx.meta.indexSymbol,
+                price: newSecPts,
+                quantity: info.turnover,
+              },
+              dayIndex,
+              intradayMinute
+            );
+          }
+        }
+        this.batchAuctionLastTrade = null;
+        this.batchAuctionSectorTurnover.clear();
       }
     }
   }
@@ -1765,9 +2525,17 @@ export class LocalMarketAdapter implements IMarketAdapter {
     this.fearIndex += (this.fearBaseline - this.fearIndex) * 0.35;
     this.fearIndex = clampVal(this.fearIndex, 12, 92);
 
+    if (this.recessionUntilTradingDay > 0 && newDay > this.recessionUntilTradingDay) {
+      this.recessionValuationScale = 1.0;
+    } else if (this.recessionValuationScale < 1 && newDay > this.recessionUntilTradingDay - 10) {
+      const gap = 1 - this.recessionValuationScale;
+      this.recessionValuationScale = Math.round((1 - gap * 0.6) * 10000) / 10000;
+    }
+
     for (const [symbol, ctx] of this.symbols.entries()) {
       const nextBounds = ctx.engine.startNewTradingDay();
       ctx.aggregator.resetIntraday();
+      ctx.dailyPriceVolumes.clear();
       this.accountManager.setMarketPrice(
         symbol,
         nextBounds.refPrice,
@@ -1804,6 +2572,11 @@ export class LocalMarketAdapter implements IMarketAdapter {
       if (Math.abs(ctx.news.sentimentScore) < 0.05 && Math.abs(deltaMult) < 0.005) {
         ctx.news = this.createDefaultNewsState(symbol, newDay);
       }
+
+      if (!ctx.isEtf && newDay - ctx.foreignTargetUpdatedDay >= 5) {
+        ctx.foreignTargetPrice = this.computeForeignTargetPrice(ctx);
+        ctx.foreignTargetUpdatedDay = newDay;
+      }
     }
 
     for (const bot of this.botProfiles) {
@@ -1811,6 +2584,36 @@ export class LocalMarketAdapter implements IMarketAdapter {
         const target = Math.round(bot.initialCash * (bot.skipPoolScale ? 1 : this.poolScale) * 0.8);
         const minThreshold = Math.round(target * bot.topUpRatio);
         this.accountManager.topUpAccountIfBelow(bot.id, minThreshold, target);
+      }
+      const accState = this.accountManager.getAccountState(bot.id);
+      const baseEquity =
+        accState.initialEquity && accState.initialEquity > 0
+          ? accState.initialEquity
+          : bot.initialCash * (bot.skipPoolScale ? 1 : this.poolScale);
+      this.accountManager.emergencyTopUpByEquity(
+        bot.id,
+        Math.round(baseEquity * 0.25),
+        Math.round(baseEquity * 0.60)
+      );
+    }
+
+    // 自營商 ETF 買賣超傳導：市場買超 ETF（自營商賣超）→ 主動型 ETF 獲得申購現金；反之贖回扣款
+    let dealerEtfNetAmount = 0;
+    for (const [sym, ctx] of this.symbols.entries()) {
+      if (!ctx.isEtf) continue;
+      const bucket = this.dailyFlows.get(sym);
+      if (bucket?.DEALER) {
+        dealerEtfNetAmount += bucket.DEALER.buyAmount - bucket.DEALER.sellAmount;
+      }
+    }
+    if (dealerEtfNetAmount !== 0) {
+      const perFundFlow = Math.round(-dealerEtfNetAmount * 0.40);
+      for (const etfBotId of ['active_etf_tech', 'active_etf_alpha']) {
+        const st = this.accountManager.getAccountState(etfBotId);
+        if (st.equity <= 0) continue;
+        const maxSwing = Math.round(st.equity * 0.15);
+        const clampedFlow = Math.max(-maxSwing, Math.min(maxSwing, perFundFlow));
+        this.accountManager.adjustCashFlow(etfBotId, clampedFlow, -Math.round(st.equity * 0.05));
       }
     }
 
@@ -1890,7 +2693,6 @@ export class LocalMarketAdapter implements IMarketAdapter {
     etfLeverage = 1,
     etfBenchmarkSymbol?: string
   ): void {
-    // 槓桿 ETF 的單日漲跌幅＝槓桿倍數 × 10%（正三倍＝±30%），原型 ETF 與個股維持 ±10%。
     const limitRatio = isEtf ? 0.1 * Math.max(1, etfLeverage) : 0.1;
     const tickSize = isEtf ? LocalMarketAdapter.ETF_TICK_SIZE : undefined;
     const engine = new MatchingEngine(symbol, refPrice, refPrice, false, limitRatio, tickSize);
@@ -1934,6 +2736,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       this.stockIdioRegime.set(symbol, clampVal(Math.sin(resolvedFund.regimePhase), -1, 1));
     }
 
+    const initNews = news ?? this.createDefaultNewsState(symbol, 1);
     const symCtx: SymbolContext = {
       symbol,
       name,
@@ -1945,11 +2748,17 @@ export class LocalMarketAdapter implements IMarketAdapter {
       aggregator,
       mmParams: defaultMm,
       fundamental: resolvedFund,
-      news: news ?? this.createDefaultNewsState(symbol, 1),
+      news: initNews,
+      foreignTargetPrice: 0,
+      foreignTargetUpdatedDay: 1,
+      dailyPriceVolumes: new Map(),
       isEtf: isEtf || resolvedFund.isEtf === true,
       etfLeverage: etfLeverage,
       etfBenchmarkSymbol,
     };
+    if (!symCtx.isEtf) {
+      symCtx.foreignTargetPrice = this.computeForeignTargetPrice(symCtx);
+    }
     this.symbols.set(symbol, symCtx);
 
     if (recomputeIndex) {
@@ -2081,6 +2890,11 @@ export class LocalMarketAdapter implements IMarketAdapter {
     return this.requireSymbol(symbol).engine.getRecentTrades(limit);
   }
 
+  forEachRestingBookOrder(symbol: string, cb: (order: Order) => void): void {
+    if (this.isIndexSymbol(symbol)) return;
+    this.requireSymbol(symbol).engine.forEachBookOrder(cb);
+  }
+
   getOpenOrders(symbol?: string, accountId = this.defaultPlayerId): Order[] {
     if (symbol && this.isIndexSymbol(symbol)) return [];
     if (symbol) {
@@ -2128,10 +2942,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     const newShortLots = Math.max(0, totalSellDemand - Math.max(0, currentQty));
     if (newShortLots <= 0) return true;
 
-    const availableBorrow = this.accountManager.getAvailableBorrowLots(
-      symbol,
-      LocalMarketAdapter.SHORT_LENDER_ACCOUNT_ID
-    );
+    const availableBorrow = this.getStockBorrowStatus(symbol).availableBorrowLots;
     return availableBorrow >= newShortLots;
   }
 
@@ -2149,15 +2960,18 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
     const { accountId, side, type, price, quantity, traderTier, displayQuantity, isPostOnly } = orderInput;
 
-    if ((clock.session === 'PRE_OPEN' || clock.session === 'PRE_CLOSE') && type === 'STOP') {
-      throw new OrderRejectError('OTHER', '集合競價試撮期間不支援觸價單（STOP），請於 09:00 盤中連續競價後下單');
+    if ((clock.session === 'PRE_OPEN' || clock.session === 'PRE_CLOSE') && (type === 'STOP' || type === 'MARKET')) {
+      throw new OrderRejectError(
+        'OTHER',
+        type === 'MARKET'
+          ? '集合競價試撮期間不支援市價單（MARKET），請改用限價單參與試撮'
+          : '集合競價試撮期間不支援觸價單（STOP），請於 09:00 盤中連續競價後下單'
+      );
     }
 
     const ctx = this.requireSymbol(orderInput.symbol);
     const unitName = ctx.isFutures ? '口數' : '張數';
 
-    // ETF 交易白名單（老大 12-09 定，22:48 收緊）：只有玩家、散戶群與本土自營商能買賣；
-    // 外資、投信、大戶、CTA 一律連賣都不能賣，免得他們把 ETF 當個股在玩。
     if (ctx.isEtf) {
       const group = this.resolveParticipantGroup(accountId);
       const allowed =
@@ -2178,13 +2992,10 @@ export class LocalMarketAdapter implements IMarketAdapter {
     }
 
     if (!this.hasEnoughBorrowLotsForOrder(accountId, orderInput.symbol, side, quantity)) {
-      const avail = this.accountManager.getAvailableBorrowLots(
-        orderInput.symbol,
-        LocalMarketAdapter.SHORT_LENDER_ACCOUNT_ID
-      );
+      const avail = this.getStockBorrowStatus(orderInput.symbol).availableBorrowLots;
       throw new OrderRejectError(
         'MARGIN',
-        `自營商券源不足（剩餘可用借券 ${avail.toLocaleString()} 張），無法新增現貨放空`
+        `市場券源上限不足（剩餘可用借券 ${avail.toLocaleString()} 張），無法新增現貨放空`
       );
     }
 
@@ -2295,11 +3106,8 @@ export class LocalMarketAdapter implements IMarketAdapter {
     const totalTargetQty = absQty * 2;
 
     if (!this.hasEnoughBorrowLotsForOrder(accountId, symbol, reverseSide, totalTargetQty)) {
-      const avail = this.accountManager.getAvailableBorrowLots(
-        symbol,
-        LocalMarketAdapter.SHORT_LENDER_ACCOUNT_ID
-      );
-      throw new Error(`自營商券源不足（剩餘 ${avail.toLocaleString()} 張），無法反手放空`);
+      const avail = this.getStockBorrowStatus(symbol).availableBorrowLots;
+      throw new Error(`市場券源不足（剩餘 ${avail.toLocaleString()} 張），無法反手放空`);
     }
 
     const otherOpenOrders = this.getTrackedOpenOrdersForAccount(accountId);
@@ -2355,6 +3163,22 @@ export class LocalMarketAdapter implements IMarketAdapter {
       }
     }
     return false;
+  }
+
+  cancelOrderBySymbol(symbol: string, orderId: string, accountId?: string): boolean {
+    if (this.getGameClock().session === 'CLOSED' || this.isIndexSymbol(symbol)) {
+      return false;
+    }
+    const ctx = this.symbols.get(symbol);
+    if (!ctx || !ctx.engine.cancelOrder(orderId)) return false;
+    if (accountId) {
+      this.openOrdersByAccount.get(accountId)?.delete(orderId);
+    } else {
+      for (const map of this.openOrdersByAccount.values()) {
+        if (map.delete(orderId)) break;
+      }
+    }
+    return true;
   }
 
   async setLeverage(accountId: string, leverage: number): Promise<AccountState> {
@@ -2441,12 +3265,6 @@ export class LocalMarketAdapter implements IMarketAdapter {
           if (order.filledQuantity <= 0) break;
           remaining -= order.filledQuantity;
         }
-
-        if (target.accountId !== this.defaultPlayerId && target.name) {
-          this.shiftFearIndex(11);
-          const headline = `【爆倉快訊】${target.name} 於 ${sym} 保證金跌破維持門檻，遭強制市價砍倉平倉！`;
-          this.pushNewsFeed('FLASH', target.name, headline, -0.65);
-        }
       }
     }
 
@@ -2461,13 +3279,35 @@ export class LocalMarketAdapter implements IMarketAdapter {
     marketRegime?: number;
     fearBaseline?: number;
     ambientFearOffset?: number;
+    recessionUntilTradingDay?: number;
+    recessionValuationScale?: number;
+    macroCycleState?: {
+      middleEastWarActive: boolean;
+      middleEastWarStartDay: number;
+      middleEastWarFirstHikeDone: boolean;
+      rateCycleType: 'HIKE' | 'CUT' | null;
+      rateCycleUntilDay: number;
+      lastMiddleEastWarDay?: number;
+      lastHikeCycleDay?: number;
+      lastCutCycleDay?: number;
+      lastMacroThemeDay?: number;
+      superCycleSymbol?: string | null;
+      superCyclePhase?: 'BOOM' | 'BUST' | null;
+      superCycleNextStepDay?: number;
+      superCycleBoomEndDay?: number;
+      superCycleBustEndDay?: number;
+      lastSuperCycleDay?: number;
+    };
     rngState?: number;
     playerRaw: ReturnType<AccountManager['exportRawAccount']>;
     mmRaw: ReturnType<AccountManager['exportRawAccount']>;
     ecoRaw: Record<string, ReturnType<AccountManager['exportRawAccount']>>;
     ecoState?: EcosystemSnapshotState;
     dailyFlows: Record<string, Record<ParticipantGroup, DailyFlowStat>>;
+    dailyAccountFlows?: Record<string, Record<string, DailyBrokerBucket>>;
     flowHistoryByDay?: Record<number, Record<string, Record<ParticipantGroup, DailyFlowStat>>>;
+    botBrokers?: Record<string, string>;
+    brokerFlowHistoryByDay?: Record<number, Record<string, Record<string, DailyBrokerBucket>>>;
     newsFeed?: NewsFeedItem[];
     newsSchedule?: {
       flashRolledDay: number;
@@ -2479,12 +3319,12 @@ export class LocalMarketAdapter implements IMarketAdapter {
       peak: number;
       deepDays: number;
       armed: boolean;
+      lastDay?: number;
       history?: Array<{ day: number; points: number }>;
     };
     indexData: {
       refPoints: number;
       lastPoints: number;
-      /** 新局開場價隨機化後，大盤基期除數必須跟著存；舊存檔沒有這個欄位。 */
       baseCap?: number;
       aggregatorData: ReturnType<CandleAggregator['exportAll']>;
     };
@@ -2507,6 +3347,9 @@ export class LocalMarketAdapter implements IMarketAdapter {
         fundamental?: FundamentalState;
         idioRegime?: number;
         news?: NewsSentimentState;
+        foreignTargetPrice?: number;
+        foreignTargetUpdatedDay?: number;
+        dailyPriceVolumes?: PriceVolumeLevel[];
       }
     >;
   } {
@@ -2520,6 +3363,9 @@ export class LocalMarketAdapter implements IMarketAdapter {
         fundamental?: FundamentalState;
         idioRegime?: number;
         news?: NewsSentimentState;
+        foreignTargetPrice?: number;
+        foreignTargetUpdatedDay?: number;
+        dailyPriceVolumes?: PriceVolumeLevel[];
       }
     > = {};
 
@@ -2532,6 +3378,9 @@ export class LocalMarketAdapter implements IMarketAdapter {
         fundamental: structuredClone(ctx.fundamental),
         idioRegime: this.stockIdioRegime.get(sym),
         news: structuredClone(ctx.news),
+        foreignTargetPrice: ctx.foreignTargetPrice,
+        foreignTargetUpdatedDay: ctx.foreignTargetUpdatedDay,
+        dailyPriceVolumes: Array.from(ctx.dailyPriceVolumes.values()).map((r) => ({ ...r })),
       };
     }
 
@@ -2564,9 +3413,28 @@ export class LocalMarketAdapter implements IMarketAdapter {
       flowsObj[sym] = structuredClone(rec);
     }
 
+    const dailyAccountFlowsObj: Record<string, Record<string, DailyBrokerBucket>> = {};
+    for (const [sym, accMap] of this.dailyAccountFlows.entries()) {
+      const rec: Record<string, DailyBrokerBucket> = {};
+      for (const [accId, stat] of accMap.entries()) {
+        rec[accId] = { ...stat };
+      }
+      dailyAccountFlowsObj[sym] = rec;
+    }
+
     const historyObj: Record<number, Record<string, Record<ParticipantGroup, DailyFlowStat>>> = {};
     for (const [dayNum, dayMap] of this.flowHistoryByDay.entries()) {
       historyObj[dayNum] = structuredClone(dayMap);
+    }
+
+    const brokerHistoryObj: Record<number, Record<string, Record<string, DailyBrokerBucket>>> = {};
+    for (const [dayNum, dayMap] of this.brokerFlowHistoryByDay.entries()) {
+      brokerHistoryObj[dayNum] = structuredClone(dayMap);
+    }
+
+    const botBrokersObj: Record<string, string> = {};
+    for (const [botId, brokerId] of this.botBrokerMap.entries()) {
+      botBrokersObj[botId] = brokerId;
     }
 
     return {
@@ -2577,13 +3445,35 @@ export class LocalMarketAdapter implements IMarketAdapter {
       marketRegime: this.marketRegime,
       fearBaseline: this.fearBaseline,
       ambientFearOffset: this.ambientFearOffset,
+      recessionUntilTradingDay: this.recessionUntilTradingDay,
+      recessionValuationScale: this.recessionValuationScale,
+      macroCycleState: {
+        middleEastWarActive: this.middleEastWarActive,
+        middleEastWarStartDay: this.middleEastWarStartDay,
+        middleEastWarFirstHikeDone: this.middleEastWarFirstHikeDone,
+        rateCycleType: this.rateCycleType,
+        rateCycleUntilDay: this.rateCycleUntilDay,
+        lastMiddleEastWarDay: this.lastMiddleEastWarDay,
+        lastHikeCycleDay: this.lastHikeCycleDay,
+        lastCutCycleDay: this.lastCutCycleDay,
+        lastMacroThemeDay: this.lastMacroThemeDay,
+        superCycleSymbol: this.superCycleSymbol,
+        superCyclePhase: this.superCyclePhase,
+        superCycleNextStepDay: this.superCycleNextStepDay,
+        superCycleBoomEndDay: this.superCycleBoomEndDay,
+        superCycleBustEndDay: this.superCycleBustEndDay,
+        lastSuperCycleDay: this.lastSuperCycleDay,
+      },
       rngState: this.rng.getState(),
       playerRaw: this.accountManager.exportRawAccount(this.defaultPlayerId),
       mmRaw: this.accountManager.exportRawAccount(this.marketMakerId),
       ecoRaw,
       ecoState: ecoState ? structuredClone(ecoState) : undefined,
       dailyFlows: flowsObj,
+      dailyAccountFlows: dailyAccountFlowsObj,
       flowHistoryByDay: historyObj,
+      botBrokers: botBrokersObj,
+      brokerFlowHistoryByDay: brokerHistoryObj,
       newsFeed: structuredClone(this.newsFeed),
       newsSchedule: {
         flashRolledDay: this.flashRolledDay,
@@ -2601,6 +3491,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
         peak: this.indexPeakPoints,
         deepDays: this.indexDeepDrawdownDays,
         armed: this.nationalFundArmed,
+        lastDay: this.lastNationalFundDay,
         history: this.indexCloseHistory,
       },
       sectorIndexData,
@@ -2616,13 +3507,35 @@ export class LocalMarketAdapter implements IMarketAdapter {
     marketRegime?: number;
     fearBaseline?: number;
     ambientFearOffset?: number;
+    recessionUntilTradingDay?: number;
+    recessionValuationScale?: number;
+    macroCycleState?: {
+      middleEastWarActive: boolean;
+      middleEastWarStartDay: number;
+      middleEastWarFirstHikeDone: boolean;
+      rateCycleType: 'HIKE' | 'CUT' | null;
+      rateCycleUntilDay: number;
+      lastMiddleEastWarDay?: number;
+      lastHikeCycleDay?: number;
+      lastCutCycleDay?: number;
+      lastMacroThemeDay?: number;
+      superCycleSymbol?: string | null;
+      superCyclePhase?: 'BOOM' | 'BUST' | null;
+      superCycleNextStepDay?: number;
+      superCycleBoomEndDay?: number;
+      superCycleBustEndDay?: number;
+      lastSuperCycleDay?: number;
+    };
     rngState?: number;
     playerRaw: ReturnType<AccountManager['exportRawAccount']>;
     mmRaw?: ReturnType<AccountManager['exportRawAccount']>;
     ecoRaw?: Record<string, ReturnType<AccountManager['exportRawAccount']>>;
     ecoState?: EcosystemSnapshotState;
     dailyFlows?: Record<string, Record<ParticipantGroup, DailyFlowStat>>;
+    dailyAccountFlows?: Record<string, Record<string, DailyBrokerBucket>>;
     flowHistoryByDay?: Record<number, Record<string, Record<ParticipantGroup, DailyFlowStat>>>;
+    botBrokers?: Record<string, string>;
+    brokerFlowHistoryByDay?: Record<number, Record<string, Record<string, DailyBrokerBucket>>>;
     newsFeed?: NewsFeedItem[];
     newsSchedule?: {
       flashRolledDay: number;
@@ -2634,6 +3547,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       peak: number;
       deepDays: number;
       armed?: boolean;
+      lastDay?: number;
       history?: Array<{ day: number; points: number }>;
     };
     indexData?: {
@@ -2661,6 +3575,9 @@ export class LocalMarketAdapter implements IMarketAdapter {
         fundamental?: Partial<FundamentalState>;
         idioRegime?: number;
         news?: NewsSentimentState;
+        foreignTargetPrice?: number;
+        foreignTargetUpdatedDay?: number;
+        dailyPriceVolumes?: PriceVolumeLevel[];
       }
     >;
   }): void {
@@ -2669,6 +3586,71 @@ export class LocalMarketAdapter implements IMarketAdapter {
     this.fearIndex = Number.isFinite(data.fearIndex) ? data.fearIndex! : 40.0;
     this.sentimentPhase = Number.isFinite(data.sentimentPhase) ? data.sentimentPhase! : 0.0;
     this.sentimentAcc = Number.isFinite(data.sentimentAcc) ? data.sentimentAcc! : 0.0;
+    this.recessionUntilTradingDay = Number.isFinite(data.recessionUntilTradingDay)
+      ? data.recessionUntilTradingDay!
+      : 0;
+    this.recessionValuationScale = Number.isFinite(data.recessionValuationScale)
+      ? clampVal(data.recessionValuationScale!, 0.4, 1.0)
+      : 1.0;
+    if (data.macroCycleState) {
+      this.middleEastWarActive = Boolean(data.macroCycleState.middleEastWarActive);
+      this.middleEastWarStartDay = Number.isFinite(data.macroCycleState.middleEastWarStartDay)
+        ? data.macroCycleState.middleEastWarStartDay
+        : 0;
+      this.middleEastWarFirstHikeDone = Boolean(data.macroCycleState.middleEastWarFirstHikeDone);
+      this.rateCycleType =
+        data.macroCycleState.rateCycleType === 'HIKE' || data.macroCycleState.rateCycleType === 'CUT'
+          ? data.macroCycleState.rateCycleType
+          : null;
+      this.rateCycleUntilDay = Number.isFinite(data.macroCycleState.rateCycleUntilDay)
+        ? data.macroCycleState.rateCycleUntilDay
+        : 0;
+      this.lastMiddleEastWarDay = Number.isFinite(data.macroCycleState.lastMiddleEastWarDay)
+        ? data.macroCycleState.lastMiddleEastWarDay!
+        : -999;
+      this.lastHikeCycleDay = Number.isFinite(data.macroCycleState.lastHikeCycleDay)
+        ? data.macroCycleState.lastHikeCycleDay!
+        : -999;
+      this.lastCutCycleDay = Number.isFinite(data.macroCycleState.lastCutCycleDay)
+        ? data.macroCycleState.lastCutCycleDay!
+        : -999;
+      this.lastMacroThemeDay = Number.isFinite(data.macroCycleState.lastMacroThemeDay)
+        ? data.macroCycleState.lastMacroThemeDay!
+        : -999;
+      this.superCycleSymbol = data.macroCycleState.superCycleSymbol ?? null;
+      this.superCyclePhase =
+        data.macroCycleState.superCyclePhase === 'BOOM' || data.macroCycleState.superCyclePhase === 'BUST'
+          ? data.macroCycleState.superCyclePhase
+          : null;
+      this.superCycleNextStepDay = Number.isFinite(data.macroCycleState.superCycleNextStepDay)
+        ? data.macroCycleState.superCycleNextStepDay!
+        : 0;
+      this.superCycleBoomEndDay = Number.isFinite(data.macroCycleState.superCycleBoomEndDay)
+        ? data.macroCycleState.superCycleBoomEndDay!
+        : 0;
+      this.superCycleBustEndDay = Number.isFinite(data.macroCycleState.superCycleBustEndDay)
+        ? data.macroCycleState.superCycleBustEndDay!
+        : 0;
+      this.lastSuperCycleDay = Number.isFinite(data.macroCycleState.lastSuperCycleDay)
+        ? data.macroCycleState.lastSuperCycleDay!
+        : -999;
+    } else {
+      this.middleEastWarActive = false;
+      this.middleEastWarStartDay = 0;
+      this.middleEastWarFirstHikeDone = false;
+      this.rateCycleType = null;
+      this.rateCycleUntilDay = 0;
+      this.lastMiddleEastWarDay = -999;
+      this.lastHikeCycleDay = -999;
+      this.lastCutCycleDay = -999;
+      this.lastMacroThemeDay = -999;
+      this.superCycleSymbol = null;
+      this.superCyclePhase = null;
+      this.superCycleNextStepDay = 0;
+      this.superCycleBoomEndDay = 0;
+      this.superCycleBustEndDay = 0;
+      this.lastSuperCycleDay = -999;
+    }
 
     if (typeof data.marketRegime === 'number' && Number.isFinite(data.marketRegime)) {
       this.marketRegime = clampVal(data.marketRegime, -1, 1);
@@ -2734,6 +3716,17 @@ export class LocalMarketAdapter implements IMarketAdapter {
       }
     }
 
+    if (data.dailyAccountFlows) {
+      for (const [sym, accRec] of Object.entries(data.dailyAccountFlows)) {
+        if (!accRec || typeof accRec !== 'object') continue;
+        const accMap = new Map<string, DailyBrokerBucket>();
+        for (const [accId, stat] of Object.entries(accRec)) {
+          if (stat) accMap.set(accId, { ...stat });
+        }
+        this.dailyAccountFlows.set(sym, accMap);
+      }
+    }
+
     this.flowHistoryByDay.clear();
     if (data.flowHistoryByDay) {
       const sortedDays = Object.keys(data.flowHistoryByDay)
@@ -2744,6 +3737,28 @@ export class LocalMarketAdapter implements IMarketAdapter {
         const dayMap = data.flowHistoryByDay[d];
         if (dayMap && typeof dayMap === 'object') {
           this.flowHistoryByDay.set(d, structuredClone(dayMap));
+        }
+      }
+    }
+
+    this.brokerFlowHistoryByDay.clear();
+    if (data.brokerFlowHistoryByDay) {
+      const sortedDays = Object.keys(data.brokerFlowHistoryByDay)
+        .map((k) => Number(k))
+        .filter((n) => Number.isFinite(n) && n > 0)
+        .sort((a, b) => a - b);
+      for (const d of sortedDays) {
+        const dayMap = data.brokerFlowHistoryByDay[d];
+        if (dayMap && typeof dayMap === 'object') {
+          this.brokerFlowHistoryByDay.set(d, structuredClone(dayMap));
+        }
+      }
+    }
+
+    if (data.botBrokers) {
+      for (const [botId, brokerId] of Object.entries(data.botBrokers)) {
+        if (typeof brokerId === 'string' && BROKER_BRANCHES.some((b) => b.id === brokerId)) {
+          this.botBrokerMap.set(botId, brokerId);
         }
       }
     }
@@ -2789,6 +3804,16 @@ export class LocalMarketAdapter implements IMarketAdapter {
       if (savedSym.news) {
         ctx.news = structuredClone(savedSym.news);
       }
+      if (!ctx.isFutures && !ctx.isEtf) {
+        ctx.foreignTargetPrice =
+          typeof savedSym.foreignTargetPrice === 'number' && savedSym.foreignTargetPrice > 0
+            ? savedSym.foreignTargetPrice
+            : this.computeForeignTargetPrice(ctx);
+        ctx.foreignTargetUpdatedDay =
+          typeof savedSym.foreignTargetUpdatedDay === 'number' && savedSym.foreignTargetUpdatedDay >= 1
+            ? savedSym.foreignTargetUpdatedDay
+            : this.getGameClock().tradingDay;
+      }
 
       const dayRef = savedSym.refPrice ?? savedSym.lastPrice;
       const limitRatio = ctx.isEtf ? 0.1 * Math.max(1, ctx.etfLeverage ?? 1) : 0.1;
@@ -2818,6 +3843,12 @@ export class LocalMarketAdapter implements IMarketAdapter {
 
       ctx.engine = engine;
       ctx.aggregator = aggregator;
+      ctx.dailyPriceVolumes.clear();
+      if (Array.isArray(savedSym.dailyPriceVolumes)) {
+        for (const r of savedSym.dailyPriceVolumes) {
+          ctx.dailyPriceVolumes.set(r.price, { ...r });
+        }
+      }
     }
 
     if (data.indexData) {
@@ -2827,7 +3858,6 @@ export class LocalMarketAdapter implements IMarketAdapter {
       if (typeof savedBaseCap === 'number' && Number.isFinite(savedBaseCap) && savedBaseCap > 0) {
         this.indexBaseCap = savedBaseCap;
       } else if (data.indexData.lastPoints > 0) {
-        // 舊存檔沒有存基期除數：用讀檔當下的總市值反推，避免指數點位跳掉。
         this.indexBaseCap = this.calcCurrentIndexCap() / data.indexData.lastPoints;
       }
       this.indexAggregator.loadAll(data.indexData.aggregatorData);
@@ -2851,12 +3881,16 @@ export class LocalMarketAdapter implements IMarketAdapter {
       this.indexPeakPoints = Math.max(...this.indexCloseHistory.map((c) => c.points));
       this.indexDeepDrawdownDays = Math.max(0, data.nationalFundState.deepDays ?? 0);
       this.nationalFundArmed = data.nationalFundState.armed ?? true;
+      this.lastNationalFundDay = Number.isFinite(data.nationalFundState.lastDay)
+        ? data.nationalFundState.lastDay!
+        : -999;
     } else {
       const currentPoints = this.calcCurrentIndexPoints();
       this.indexCloseHistory = [{ day: this.getGameClock().tradingDay, points: currentPoints }];
       this.indexPeakPoints = Math.max(this.indexPeakPoints, currentPoints);
       this.indexDeepDrawdownDays = 0;
       this.nationalFundArmed = true;
+      this.lastNationalFundDay = -999;
     }
 
     for (const [idxSym, secCtx] of this.sectorIndices.entries()) {

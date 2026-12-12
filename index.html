@@ -529,7 +529,7 @@
         font-family: ui-monospace, Consolas, monospace;
       }
 
-      #start-modal, #flow-modal, #news-modal, #perf-modal, #trades-modal {
+      #start-modal, #flow-modal, #news-modal, #perf-modal, #trades-modal, #overview-modal {
         position: fixed;
         inset: 0;
         background: rgba(10, 14, 22, 0.88);
@@ -582,8 +582,10 @@
         border: 1px solid #33415c;
         border-radius: 10px;
         padding: 20px 24px;
-        width: 660px;
+        width: 720px;
         max-width: 94vw;
+        max-height: 88vh;
+        overflow-y: auto;
         box-shadow: 0 12px 40px rgba(0, 0, 0, 0.65);
       }
       .flow-header {
@@ -805,6 +807,74 @@
       .trades-table-wrap tr.clickable-trade-row:hover td {
         background: rgba(77, 171, 247, 0.16);
       }
+      .overview-table-wrap {
+        flex: 1;
+        overflow-y: auto;
+        margin-top: 8px;
+        border: 1px solid #232b3e;
+        border-radius: 6px;
+      }
+      #overview-box {
+        background: #141926;
+        border: 1px solid #2d374e;
+        border-radius: 8px;
+        padding: 18px 22px;
+        width: 900px;
+        max-width: 96vw;
+        max-height: 86vh;
+        display: flex;
+        flex-direction: column;
+      }
+      .overview-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+      .overview-table th,
+      .overview-table td {
+        padding: 5px 8px;
+        border-bottom: 1px solid #1c2333;
+        text-align: right;
+        white-space: nowrap;
+      }
+      .overview-table th {
+        position: sticky;
+        top: 0;
+        background: #141a26;
+        color: #8b98b8;
+        font-weight: 600;
+      }
+      .overview-table th:nth-child(1),
+      .overview-table td:nth-child(1),
+      .overview-table th:nth-child(2),
+      .overview-table td:nth-child(2) {
+        text-align: left;
+      }
+      .overview-table tr.clickable-overview-row {
+        cursor: pointer;
+      }
+      .overview-table tr.clickable-overview-row:hover td {
+        background: rgba(77, 171, 247, 0.14);
+      }
+      .overview-table td.overview-limit-up,
+      .overview-table tr.clickable-overview-row:hover td.overview-limit-up {
+        background: rgba(217, 45, 32, 0.9);
+        color: #ffffff !important;
+        font-weight: 700;
+      }
+      .overview-table td.overview-limit-up span {
+        color: #ffffff !important;
+      }
+      .overview-table td.overview-limit-down,
+      .overview-table tr.clickable-overview-row:hover td.overview-limit-down {
+        background: rgba(14, 159, 110, 0.9);
+        color: #ffffff !important;
+        font-weight: 700;
+      }
+      .overview-table td.overview-limit-down span {
+        color: #ffffff !important;
+      }
     </style>
   </head>
   <body>
@@ -857,6 +927,26 @@
           </thead>
           <tbody id="flow-tbody"></tbody>
         </table>
+        <div id="broker-flow-section" style="display:none;margin-top:14px;padding-top:12px;border-top:1px solid #2d374e;">
+          <div style="font-size:14px;font-weight:bold;color:#fff;margin-bottom:6px;">
+            🏦 個股券商分點買賣超（買超前三 vs 賣超前三）
+            <span style="font-size:11px;font-weight:normal;color:#8b98b8;margin-left:6px;">（僅統計機構與主力，不含散戶／玩家／期貨造市商）</span>
+          </div>
+          <table class="flow-table">
+            <thead>
+              <tr>
+                <th>名次</th>
+                <th>買超分點</th>
+                <th>買超張數</th>
+                <th>買均價</th>
+                <th>賣超分點</th>
+                <th>賣超張數</th>
+                <th>賣均價</th>
+              </tr>
+            </thead>
+            <tbody id="broker-flow-tbody"></tbody>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -868,6 +958,11 @@
             <div style="font-size:12px;color:#8b98b8;margin-top:3px;">每 15 天公布月營收、每 35 天公布季報（永久修正 EPS／每股淨值）｜每 30 天央行利率決議｜盤中隨機板塊與突發快訊</div>
           </div>
           <button id="btn-news-close" style="background:#2b3447;color:#e6ebf5;">關閉</button>
+        </div>
+        <div id="news-filter-bar" style="display:flex;gap:8px;margin:8px 0 10px;">
+          <button class="btn-tf active" data-news-cat="ALL">全部</button>
+          <button class="btn-tf" data-news-cat="EARNINGS">財報／營收</button>
+          <button class="btn-tf" data-news-cat="OTHER">其他消息</button>
         </div>
         <div id="news-list"></div>
       </div>
@@ -916,14 +1011,18 @@
         <div class="flow-header">
           <div>
             <div id="trades-modal-title" style="font-size:17px;font-weight:bold;color:#fff;">🕒 過去 150 筆逐筆成交明細</div>
-            <div style="font-size:12px;color:#8b98b8;margin-top:3px;">由新到舊排列（點擊任一成交列可快速帶入價格至下單框）</div>
+            <div id="trades-modal-subtitle" style="font-size:12px;color:#8b98b8;margin-top:3px;">由新到舊排列（點擊任一成交列可快速帶入價格至下單框）</div>
           </div>
-          <button id="btn-trades-close" style="background:#2b3447;color:#e6ebf5;">關閉</button>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button id="btn-trades-tab-tape" class="btn-tab active" style="padding:5px 10px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.2);color:#e0f2fe;cursor:pointer;font-size:12px;">🕒 近 150 筆逐筆</button>
+            <button id="btn-trades-tab-profile" class="btn-tab" style="padding:5px 10px;border-radius:6px;border:1px solid #2b3447;background:#1b2333;color:#94a3b8;cursor:pointer;font-size:12px;">📊 當日分價量表</button>
+            <button id="btn-trades-close" style="background:#2b3447;color:#e6ebf5;">關閉</button>
+          </div>
         </div>
         <div class="trades-table-wrap">
           <table class="flow-table" style="margin-top:0;">
             <thead>
-              <tr>
+              <tr id="trades-modal-thead-row">
                 <th>時間</th>
                 <th>買價</th>
                 <th>賣價</th>
@@ -938,6 +1037,35 @@
       </div>
     </div>
 
+    <div id="overview-modal">
+      <div id="overview-box">
+        <div class="flow-header">
+          <div>
+            <div style="font-size:17px;font-weight:bold;color:#fff;">📋 個股與 ETF 一覽</div>
+            <div id="overview-subtitle" style="font-size:12px;color:#8b98b8;margin-top:3px;">點擊任一列可切換至該標的｜籌碼統計前一日（主力法人淨買賣超 ÷ 當日交易總額：&gt;10% 大買、&lt;-10% 大賣）</div>
+          </div>
+          <button id="btn-overview-close" style="background:#2b3447;color:#e6ebf5;">關閉</button>
+        </div>
+        <div id="overview-table-wrap" class="overview-table-wrap">
+          <table class="overview-table">
+            <thead>
+              <tr id="overview-thead-row">
+                <th data-sort-key="symbol" style="cursor:pointer;user-select:none;">代號 <span class="sort-ind">▲</span></th>
+                <th data-sort-key="name" style="cursor:pointer;user-select:none;">名稱 <span class="sort-ind"></span></th>
+                <th data-sort-key="price" style="cursor:pointer;user-select:none;">現價 <span class="sort-ind"></span></th>
+                <th data-sort-key="pct" style="cursor:pointer;user-select:none;">漲跌幅 <span class="sort-ind"></span></th>
+                <th data-sort-key="vol" style="cursor:pointer;user-select:none;">成交量 <span class="sort-ind"></span></th>
+                <th data-sort-key="pct3d" style="cursor:pointer;user-select:none;">近三日總漲跌幅 <span class="sort-ind"></span></th>
+                <th data-sort-key="pct10d" style="cursor:pointer;user-select:none;">近十日總漲跌幅 <span class="sort-ind"></span></th>
+                <th>籌碼</th>
+              </tr>
+            </thead>
+            <tbody id="overview-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
     <div id="left">
       <div class="top-meta-bar">
         <span id="account-bar" style="font-family:monospace;">載入帳戶中...</span>
@@ -945,6 +1073,7 @@
           <span id="clock-bar" style="font-size:12px;color:#9aa5be;font-family:monospace;">Day 1 08:30:00</span>
           <button id="btn-open-perf" class="btn-perf" title="查看個人交易勝率、歷史損益曲線與最大回撤">🏆 戰績</button>
           <button id="btn-open-flow" class="btn-flow" title="查看當日即時／盤後籌碼買賣超">📊 籌碼</button>
+          <button id="btn-open-overview" class="btn-flow" title="查看所有個股與 ETF 漲跌幅、成交量與籌碼一覽">📋 個股一覽</button>
           <div id="speed-group" class="speed-group" title="切換模擬推進倍速（1x=現實1:1｜30x=標準速度）">
             <button class="btn-speed" data-speed="1">1x</button>
             <button class="btn-speed" data-speed="10">10x</button>
@@ -952,7 +1081,6 @@
             <button class="btn-speed" data-speed="100">100x</button>
             <button class="btn-speed" data-speed="300">300x</button>
           </div>
-          <span id="actual-speed-label"></span>
           <button id="btn-reset" style="background:#2b3447;color:#cbd5e1;padding:4px 8px;font-size:12px;">重開</button>
         </div>
       </div>
@@ -1009,6 +1137,7 @@
           <button class="btn-tf" data-tf="1m">1分K</button>
           <button class="btn-tf" data-tf="5m">5分K</button>
           <button class="btn-tf" data-tf="1D">日K</button>
+          <button class="btn-tf" data-tf="1W">周K</button>
           <button class="btn-tf" data-tf="1M">月K</button>
         </div>
         <span id="tf-info" style="font-size:11.5px;color:#7c88a6;">試撮 60s → 盤中 600s (09:00~13:00) → 收盤試撮 60s → 休息 60s</span>

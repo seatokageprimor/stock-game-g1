@@ -45,6 +45,8 @@ export class MatchingEngine {
   private seq = 0;
   private callAuctionMode = false;
   private lastSimulatedQuote: CallAuctionQuote | null = null;
+  private bookDirty = true;
+  private cachedSnapshot5: OrderBookSnapshot | null = null;
 
   constructor(
     symbol: string,
@@ -77,6 +79,7 @@ export class MatchingEngine {
     if (!enabled) {
       this.lastSimulatedQuote = null;
     }
+    this.bookDirty = true;
   }
 
   isCallAuctionMode(): boolean {
@@ -224,6 +227,7 @@ export class MatchingEngine {
     }
 
     this.evaluateStopOrders(timestamp);
+    this.bookDirty = true;
     return executedTrades;
   }
 
@@ -236,6 +240,7 @@ export class MatchingEngine {
     this.stopOrders = [];
     this.trades = [];
     this.lastSimulatedQuote = null;
+    this.bookDirty = true;
 
     const nextRef = TickSystem.snapPrice(this.lastPrice, this.isFutures, this.tickSize);
     this.refPrice = nextRef;
@@ -262,6 +267,7 @@ export class MatchingEngine {
     this.stopOrders = [];
     this.trades = [];
     this.lastSimulatedQuote = null;
+    this.bookDirty = true;
   }
 
   restoreOrders(savedOrders: Order[]): void {
@@ -279,6 +285,7 @@ export class MatchingEngine {
     }
     this.sortBids();
     this.sortAsks();
+    this.bookDirty = true;
   }
 
   submitOrder(input: SubmitOrderInput): Order {
@@ -347,12 +354,11 @@ export class MatchingEngine {
         return order;
       }
       if (order.side === 'BUY') {
-        this.bids.push(order);
-        this.sortBids();
+        this.insertBid(order);
       } else {
-        this.asks.push(order);
-        this.sortAsks();
+        this.insertAsk(order);
       }
+      this.bookDirty = true;
       return order;
     }
 
@@ -396,10 +402,16 @@ export class MatchingEngine {
       return false;
     };
 
-    return cancelFrom(this.bids) || cancelFrom(this.asks) || cancelFrom(this.stopOrders);
+    const removed = cancelFrom(this.bids) || cancelFrom(this.asks) || cancelFrom(this.stopOrders);
+    if (removed) this.bookDirty = true;
+    return removed;
   }
 
   getOrderBookSnapshot(depth = 5): OrderBookSnapshot {
+    if (depth === 5 && !this.bookDirty && this.cachedSnapshot5) {
+      return this.cachedSnapshot5;
+    }
+
     const bids = this.aggregateLevels(this.bids, depth);
     const asks = this.aggregateLevels(this.asks, depth);
     const bestBid = bids[0]?.price ?? this.lastPrice;
@@ -419,7 +431,7 @@ export class MatchingEngine {
           : null);
     }
 
-    return {
+    const snap: OrderBookSnapshot = {
       symbol: this.symbol,
       timestamp: Date.now(),
       bids,
@@ -434,11 +446,26 @@ export class MatchingEngine {
       simulatedVolume: simQuote?.volume,
       tickSize: this.getPriceTick(),
     };
+
+    if (depth === 5) {
+      this.cachedSnapshot5 = snap;
+      this.bookDirty = false;
+    }
+    return snap;
   }
 
   /** 這一檔目前的跳動單位（ETF 固定 0.1、期貨 1、個股依價格級距）。 */
   getPriceTick(): number {
     return TickSystem.getTickSize(this.lastPrice, this.isFutures, this.tickSize);
+  }
+
+  forEachBookOrder(cb: (order: Order) => void): void {
+    for (let i = 0; i < this.bids.length; i++) {
+      cb(this.bids[i]);
+    }
+    for (let i = 0; i < this.asks.length; i++) {
+      cb(this.asks[i]);
+    }
   }
 
   getOpenOrders(accountId?: string): Order[] {
@@ -468,8 +495,7 @@ export class MatchingEngine {
         if (order.type === 'ICEBERG' && order.displayQuantity !== undefined) {
           order.peakRemaining = Math.min(rem, order.displayQuantity);
         }
-        this.bids.push(order);
-        this.sortBids();
+        this.insertBid(order);
       }
     } else {
       this.matchSellOrder(order, timestamp);
@@ -478,32 +504,70 @@ export class MatchingEngine {
         if (order.type === 'ICEBERG' && order.displayQuantity !== undefined) {
           order.peakRemaining = Math.min(rem, order.displayQuantity);
         }
-        this.asks.push(order);
-        this.sortAsks();
+        this.insertAsk(order);
       }
     }
 
     this.evaluateStopOrders(timestamp);
+    this.bookDirty = true;
+  }
+
+  private compareBid(a: Order, b: Order): number {
+    if (b.price! !== a.price!) return b.price! - a.price!;
+    const aMkt = a.type === 'MARKET' ? 0 : 1;
+    const bMkt = b.type === 'MARKET' ? 0 : 1;
+    if (aMkt !== bMkt) return aMkt - bMkt;
+    return a.timestamp - b.timestamp;
+  }
+
+  private compareAsk(a: Order, b: Order): number {
+    if (a.price! !== b.price!) return a.price! - b.price!;
+    const aMkt = a.type === 'MARKET' ? 0 : 1;
+    const bMkt = b.type === 'MARKET' ? 0 : 1;
+    if (aMkt !== bMkt) return aMkt - bMkt;
+    return a.timestamp - b.timestamp;
+  }
+
+  private insertBid(order: Order): void {
+    const list = this.bids;
+    const n = list.length;
+    if (n === 0 || this.compareBid(list[n - 1], order) <= 0) {
+      list.push(order);
+      return;
+    }
+    let lo = 0;
+    let hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.compareBid(list[mid], order) <= 0) lo = mid + 1;
+      else hi = mid;
+    }
+    list.splice(lo, 0, order);
+  }
+
+  private insertAsk(order: Order): void {
+    const list = this.asks;
+    const n = list.length;
+    if (n === 0 || this.compareAsk(list[n - 1], order) <= 0) {
+      list.push(order);
+      return;
+    }
+    let lo = 0;
+    let hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.compareAsk(list[mid], order) <= 0) lo = mid + 1;
+      else hi = mid;
+    }
+    list.splice(lo, 0, order);
   }
 
   private sortBids(): void {
-    this.bids.sort((a, b) => {
-      if (b.price! !== a.price!) return b.price! - a.price!;
-      const aMkt = a.type === 'MARKET' ? 0 : 1;
-      const bMkt = b.type === 'MARKET' ? 0 : 1;
-      if (aMkt !== bMkt) return aMkt - bMkt;
-      return a.timestamp - b.timestamp;
-    });
+    this.bids.sort((a, b) => this.compareBid(a, b));
   }
 
   private sortAsks(): void {
-    this.asks.sort((a, b) => {
-      if (a.price! !== b.price!) return a.price! - b.price!;
-      const aMkt = a.type === 'MARKET' ? 0 : 1;
-      const bMkt = b.type === 'MARKET' ? 0 : 1;
-      if (aMkt !== bMkt) return aMkt - bMkt;
-      return a.timestamp - b.timestamp;
-    });
+    this.asks.sort((a, b) => this.compareAsk(a, b));
   }
 
   private matchBuyOrder(buyOrder: Order, timestamp: number): void {

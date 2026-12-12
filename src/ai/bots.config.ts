@@ -1,17 +1,19 @@
-import type { ParticipantGroup, SectorId, TraderTier } from '../types/market';
+﻿import type { ParticipantGroup, SectorId, TraderTier } from '../types/market';
 
 export type BotStrategyType =
   | 'FUTURES_MARKET_MAKER'
   | 'PROP_DEALER'
   | 'VALUE_INSTITUTION'
   | 'PASSIVE_LONG_FUND'
+  | 'FOREIGN_TECH_FEAR'
   | 'ACTIVE_ETF_FUND'
   | 'CTA_TREND_FUND'
   | 'OVERNIGHT_DAY_TRADER'
   | 'MOMENTUM_WHALE'
   | 'INDEX_PAIR_ARB'
   | 'RETAIL_SWARM'
-  | 'RETAIL_MOB';
+  | 'RETAIL_MOB'
+  | 'GEMINI_ALPHA_QUANT';
 
 export interface BotProfile {
   id: string;
@@ -22,25 +24,17 @@ export interface BotProfile {
   initialCash: number;
   leverage: number;
   creditLimit: number;
-  /** 激進程度（0.3 = 保守、1.0 = 標準、1.8 = 極度激進重倉） */
   aggression: number;
-  /** 開局現貨底倉佔各股流通張數（floatLots）的基準持股比例（直接派發、不扣初始現金） */
   holdingWeight?: number;
-  /** 板塊偏好權重（>1.0 代表重押加碼該板塊，<1.0 代表減碼或迴避） */
   sectorBias?: Partial<Record<SectorId, number>>;
-  /** 雙向套利設定（專供 INDEX_PAIR_ARB 策略使用） */
   pairArbConfig?: {
     futuresSymbol: string;
     spotSymbol: string;
     triggerSpreadPct: number;
   };
-  /** 散戶分派（RETAIL_SWARM 專用）：DIP＝抄底派、MOMENTUM＝追高殺低派。 */
   retailStyle?: 'DIP' | 'MOMENTUM';
-  /** 不隨股票檔數放大初始資金（散戶大軍固定 1,000 億）。 */
   skipPoolScale?: boolean;
-  /** 是否允許在保證金跌破門檻時觸發爆倉強制平倉 */
   canLiquidate: boolean;
-  /** 換日可用現金補血門檻比例（相對於 initialCash * 0.8；0 代表不補血） */
   topUpRatio: number;
 }
 
@@ -51,7 +45,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'DEALER',
     traderTier: 'MARKET_MAKER',
     strategy: 'FUTURES_MARKET_MAKER',
-    initialCash: 10_000_000_000,
+    initialCash: 100_000_000_000,
     leverage: 5,
     creditLimit: 30_000_000_000,
     aggression: 0.85,
@@ -64,7 +58,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'DEALER',
     traderTier: 'INSTITUTIONAL',
     strategy: 'PROP_DEALER',
-    initialCash: 6_000_000_000,
+    initialCash: 60_000_000_000,
     leverage: 3,
     creditLimit: 12_000_000_000,
     aggression: 1.1,
@@ -78,7 +72,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'FOREIGN',
     traderTier: 'INSTITUTIONAL',
     strategy: 'VALUE_INSTITUTION',
-    initialCash: 45_000_000_000,
+    initialCash: 450_000_000_000,
     leverage: 3,
     creditLimit: 120_000_000_000,
     aggression: 1.15,
@@ -90,7 +84,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       SHIPPING: 0.75,
     },
     canLiquidate: true,
-    topUpRatio: 0.5,
+    topUpRatio: 0,
   },
   {
     id: 'foreign_sovereign_1',
@@ -98,7 +92,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'FOREIGN',
     traderTier: 'INSTITUTIONAL',
     strategy: 'VALUE_INSTITUTION',
-    initialCash: 40_000_000_000,
+    initialCash: 400_000_000_000,
     leverage: 2,
     creditLimit: 100_000_000_000,
     aggression: 1.0,
@@ -108,32 +102,32 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       SHIPPING: 1.4,
       SEMI: 0.7,
       IC_DESIGN: 0.65,
-      PHARMA: 0.8,
+      PHARMA: 1.05,
     },
     canLiquidate: true,
-    topUpRatio: 0.5,
+    topUpRatio: 0,
   },
   {
-    id: 'passive_etf_giant',
-    name: '台股加權被動 ETF 巨頭（雙邊申贖與指數再平衡）',
-    group: 'TRUST',
+    id: 'foreign_tech_fear_1',
+    name: '外資量化技術與恐慌策略基金（純技術面與恐慌指數）',
+    group: 'FOREIGN',
     traderTier: 'INSTITUTIONAL',
-    strategy: 'PASSIVE_LONG_FUND',
-    initialCash: 55_000_000_000,
+    strategy: 'FOREIGN_TECH_FEAR',
+    initialCash: 30_000_000_000,
     leverage: 1,
     creditLimit: 0,
-    aggression: 1.25,
-    holdingWeight: 0.12,
+    aggression: 1.15,
+    holdingWeight: 0.018,
     sectorBias: {
       SEMI: 1.35,
       FINANCE: 1.15,
       AI_HW: 1.15,
       IC_DESIGN: 1.1,
       SHIPPING: 0.95,
-      PHARMA: 0.75,
+      PHARMA: 0.95,
     },
     canLiquidate: false,
-    topUpRatio: 0.5,
+    topUpRatio: 0,
   },
   {
     id: 'life_insurer_fund',
@@ -141,7 +135,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'FOREIGN',
     traderTier: 'INSTITUTIONAL',
     strategy: 'PASSIVE_LONG_FUND',
-    initialCash: 50_000_000_000,
+    initialCash: 500_000_000_000,
     leverage: 1,
     creditLimit: 0,
     aggression: 1.1,
@@ -152,10 +146,10 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       SHIPPING: 1.15,
       AI_HW: 0.95,
       IC_DESIGN: 0.9,
-      PHARMA: 0.85,
+      PHARMA: 1.05,
     },
     canLiquidate: false,
-    topUpRatio: 0.5,
+    topUpRatio: 0,
   },
   {
     id: 'active_etf_tech',
@@ -163,7 +157,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'TRUST',
     traderTier: 'INSTITUTIONAL',
     strategy: 'ACTIVE_ETF_FUND',
-    initialCash: 1_480_000_000,
+    initialCash: 14_800_000_000,
     leverage: 1,
     creditLimit: 0,
     aggression: 1.25,
@@ -174,7 +168,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       IC_DESIGN: 1.5,
       FINANCE: 0.45,
       SHIPPING: 0.4,
-      PHARMA: 0.75,
+      PHARMA: 0.9,
     },
     canLiquidate: false,
     topUpRatio: 0,
@@ -185,7 +179,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'TRUST',
     traderTier: 'INSTITUTIONAL',
     strategy: 'ACTIVE_ETF_FUND',
-    initialCash: 1_350_000_000,
+    initialCash: 13_500_000_000,
     leverage: 1,
     creditLimit: 0,
     aggression: 1.2,
@@ -203,14 +197,14 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
   },
   {
     id: 'cta_trend_macro',
-    name: '全市場量化 CTA 趨勢基金 A（期現順勢追蹤）',
+    name: '全市場量化 CTA 趨勢基金 A（放量追價縮量回補）',
     group: 'FOREIGN',
     traderTier: 'INSTITUTIONAL',
     strategy: 'CTA_TREND_FUND',
-    initialCash: 4_000_000_000,
-    leverage: 6,
-    creditLimit: 6_000_000_000,
-    aggression: 1.15,
+    initialCash: 8_000_000_000,
+    leverage: 10,
+    creditLimit: 0,
+    aggression: 1.3,
     holdingWeight: 0,
     sectorBias: {
       SEMI: 1.35,
@@ -220,18 +214,18 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       FINANCE: 0.9,
     },
     canLiquidate: true,
-    topUpRatio: 0.45,
+    topUpRatio: 0,
   },
   {
     id: 'cta_trend_fast',
-    name: '短波段動能 CTA 基金 B（高頻突破追蹤）',
+    name: '短波段動能 CTA 基金 B（高頻量能突破追蹤）',
     group: 'FOREIGN',
     traderTier: 'INSTITUTIONAL',
     strategy: 'CTA_TREND_FUND',
-    initialCash: 3_000_000_000,
-    leverage: 7,
-    creditLimit: 4_500_000_000,
-    aggression: 1.25,
+    initialCash: 8_000_000_000,
+    leverage: 10,
+    creditLimit: 0,
+    aggression: 1.4,
     holdingWeight: 0,
     sectorBias: {
       AI_HW: 1.5,
@@ -242,38 +236,38 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       FINANCE: 0.6,
     },
     canLiquidate: true,
-    topUpRatio: 0.45,
+    topUpRatio: 0,
   },
   {
     id: 'macro_hedge_fund',
-    name: '巨鱷宏觀對沖基金（權值與期指波段）',
+    name: '巨鱷宏觀對沖基金（權值波段與高檔調節）',
     group: 'FOREIGN',
     traderTier: 'INSTITUTIONAL',
     strategy: 'MOMENTUM_WHALE',
-    initialCash: 3_000_000_000,
+    initialCash: 12_000_000_000,
     leverage: 8,
-    creditLimit: 3_000_000_000,
+    creditLimit: 12_000_000_000,
     aggression: 1.55,
-    holdingWeight: 0.01875,
+    holdingWeight: 0,
     sectorBias: {
       SEMI: 1.6,
       FINANCE: 1.25,
       SHIPPING: 1.2,
     },
     canLiquidate: true,
-    topUpRatio: 0.4,
+    topUpRatio: 0,
   },
   {
     id: 'tech_momentum_hf',
-    name: '美系科技動能基金（半導體與 AI 追價）',
+    name: '美系科技動能基金（半導體與 AI 波段）',
     group: 'FOREIGN',
     traderTier: 'INSTITUTIONAL',
     strategy: 'MOMENTUM_WHALE',
-    initialCash: 2_500_000_000,
+    initialCash: 10_000_000_000,
     leverage: 6,
-    creditLimit: 2_500_000_000,
+    creditLimit: 10_000_000_000,
     aggression: 1.5,
-    holdingWeight: 0.0165,
+    holdingWeight: 0,
     sectorBias: {
       AI_HW: 1.65,
       IC_DESIGN: 1.55,
@@ -281,19 +275,19 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       FINANCE: 0.4,
     },
     canLiquidate: true,
-    topUpRatio: 0.4,
+    topUpRatio: 0,
   },
   {
     id: 'event_arb_hf',
-    name: '事件驅動對沖基金（短線快打調節）',
+    name: '事件驅動對沖基金（短線快打與高檔派發）',
     group: 'FOREIGN',
     traderTier: 'INSTITUTIONAL',
     strategy: 'MOMENTUM_WHALE',
-    initialCash: 1_800_000_000,
+    initialCash: 10_000_000_000,
     leverage: 7,
-    creditLimit: 2_000_000_000,
+    creditLimit: 10_000_000_000,
     aggression: 1.65,
-    holdingWeight: 0.01125,
+    holdingWeight: 0,
     sectorBias: {
       SEMI: 1.35,
       AI_HW: 1.35,
@@ -301,7 +295,69 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       IC_DESIGN: 1.25,
     },
     canLiquidate: true,
-    topUpRatio: 0.4,
+    topUpRatio: 0,
+  },
+  {
+    id: 'pacific_macro_hf',
+    name: '亞太宏觀策略對沖基金（金融航運傳產波段）',
+    group: 'FOREIGN',
+    traderTier: 'INSTITUTIONAL',
+    strategy: 'MOMENTUM_WHALE',
+    initialCash: 10_000_000_000,
+    leverage: 6,
+    creditLimit: 10_000_000_000,
+    aggression: 1.5,
+    holdingWeight: 0,
+    sectorBias: {
+      FINANCE: 1.65,
+      SHIPPING: 1.55,
+      PHARMA: 1.35,
+      SEMI: 0.9,
+    },
+    canLiquidate: true,
+    topUpRatio: 0,
+  },
+  {
+    id: 'biotech_quant_hf',
+    name: '生技醫療與轉機對沖基金（中小型題材波段）',
+    group: 'FOREIGN',
+    traderTier: 'INSTITUTIONAL',
+    strategy: 'MOMENTUM_WHALE',
+    initialCash: 8_000_000_000,
+    leverage: 6,
+    creditLimit: 8_000_000_000,
+    aggression: 1.55,
+    holdingWeight: 0,
+    sectorBias: {
+      PHARMA: 1.75,
+      SHIPPING: 1.45,
+      IC_DESIGN: 1.3,
+      AI_HW: 1.15,
+    },
+    canLiquidate: true,
+    topUpRatio: 0,
+  },
+  {
+    id: 'gemini_alpha_fund',
+    name: '星瞳雙子量化α基金（均值回歸與季線低吸）',
+    group: 'FOREIGN',
+    traderTier: 'INSTITUTIONAL',
+    strategy: 'GEMINI_ALPHA_QUANT',
+    initialCash: 15_000_000_000,
+    leverage: 5,
+    creditLimit: 500_000_000,
+    aggression: 1.25,
+    holdingWeight: 0,
+    sectorBias: {
+      SEMI: 1.25,
+      AI_HW: 1.25,
+      IC_DESIGN: 1.2,
+      PHARMA: 1.1,
+      FINANCE: 1.0,
+      SHIPPING: 0.9,
+    },
+    canLiquidate: true,
+    topUpRatio: 0,
   },
   {
     id: 'idxf_1001_arb_fund',
@@ -309,7 +365,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'FOREIGN',
     traderTier: 'INSTITUTIONAL',
     strategy: 'INDEX_PAIR_ARB',
-    initialCash: 6_000_000_000,
+    initialCash: 60_000_000_000,
     leverage: 5,
     creditLimit: 10_000_000_000,
     aggression: 1.25,
@@ -320,7 +376,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       triggerSpreadPct: 0.0012,
     },
     canLiquidate: true,
-    topUpRatio: 0.5,
+    topUpRatio: 0,
   },
   {
     id: 'trust_growth_1',
@@ -328,7 +384,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'TRUST',
     traderTier: 'INSTITUTIONAL',
     strategy: 'VALUE_INSTITUTION',
-    initialCash: 16_000_000_000,
+    initialCash: 160_000_000_000,
     leverage: 2,
     creditLimit: 30_000_000_000,
     aggression: 1.2,
@@ -340,7 +396,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       FINANCE: 0.5,
     },
     canLiquidate: true,
-    topUpRatio: 0.5,
+    topUpRatio: 0,
   },
   {
     id: 'overnight_whale_1',
@@ -348,9 +404,9 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'WHALE',
     traderTier: 'INSTITUTIONAL',
     strategy: 'OVERNIGHT_DAY_TRADER',
-    initialCash: 500_000_000,
-    leverage: 6,
-    creditLimit: 500_000_000,
+    initialCash: 10_000_000_000,
+    leverage: 1,
+    creditLimit: 0,
     aggression: 1.65,
     holdingWeight: 0,
     sectorBias: {
@@ -361,28 +417,27 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       SEMI: 1.1,
     },
     canLiquidate: true,
-    topUpRatio: 0.45,
+    topUpRatio: 0,
   },
   {
-    id: 'overnight_whale_2',
-    name: '富邦建國系隔日衝大戶（尾盤搶單早盤沖銷）',
+    id: 'whale_3',
+    name: '主力大戶 C（航運生技與傳產作手）',
     group: 'WHALE',
     traderTier: 'INSTITUTIONAL',
-    strategy: 'OVERNIGHT_DAY_TRADER',
-    initialCash: 500_000_000,
-    leverage: 6,
-    creditLimit: 500_000_000,
-    aggression: 1.6,
-    holdingWeight: 0,
+    strategy: 'MOMENTUM_WHALE',
+    initialCash: 3_000_000_000,
+    leverage: 5,
+    creditLimit: 1_500_000_000,
+    aggression: 1.32,
+    holdingWeight: 0.035,
     sectorBias: {
-      PHARMA: 1.6,
-      IC_DESIGN: 1.45,
-      AI_HW: 1.45,
-      SHIPPING: 1.3,
-      SEMI: 1.0,
+      SHIPPING: 1.65,
+      PHARMA: 1.55,
+      FINANCE: 1.25,
+      IC_DESIGN: 1.15,
     },
     canLiquidate: true,
-    topUpRatio: 0.45,
+    topUpRatio: 0,
   },
   {
     id: 'whale_1',
@@ -390,9 +445,9 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'WHALE',
     traderTier: 'INSTITUTIONAL',
     strategy: 'MOMENTUM_WHALE',
-    initialCash: 100_000_000,
+    initialCash: 3_000_000_000,
     leverage: 5,
-    creditLimit: 500_000_000,
+    creditLimit: 1_500_000_000,
     aggression: 1.35,
     holdingWeight: 0.04875,
     sectorBias: {
@@ -402,7 +457,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       SHIPPING: 1.25,
     },
     canLiquidate: true,
-    topUpRatio: 0.5,
+    topUpRatio: 0,
   },
   {
     id: 'whale_2',
@@ -410,9 +465,9 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'WHALE',
     traderTier: 'INSTITUTIONAL',
     strategy: 'MOMENTUM_WHALE',
-    initialCash: 100_000_000,
+    initialCash: 3_000_000_000,
     leverage: 5,
-    creditLimit: 500_000_000,
+    creditLimit: 1_500_000_000,
     aggression: 1.3,
     holdingWeight: 0.04125,
     sectorBias: {
@@ -422,7 +477,7 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
       SEMI: 0.9,
     },
     canLiquidate: true,
-    topUpRatio: 0.5,
+    topUpRatio: 0,
   },
   {
     id: 'retail_dip_1',
@@ -431,13 +486,13 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     traderTier: 'RETAIL',
     strategy: 'RETAIL_SWARM',
     retailStyle: 'DIP',
-    initialCash: 450_000_000,
-    leverage: 2,
-    creditLimit: 900_000_000,
+    initialCash: 10_000_000_000,
+    leverage: 3,
+    creditLimit: 5_000_000_000,
     aggression: 0.95,
     holdingWeight: 0.012,
     canLiquidate: true,
-    topUpRatio: 0.4,
+    topUpRatio: 0,
   },
   {
     id: 'retail_momentum_1',
@@ -446,13 +501,13 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     traderTier: 'RETAIL',
     strategy: 'RETAIL_SWARM',
     retailStyle: 'MOMENTUM',
-    initialCash: 450_000_000,
-    leverage: 2,
-    creditLimit: 900_000_000,
+    initialCash: 10_000_000_000,
+    leverage: 3,
+    creditLimit: 5_000_000_000,
     aggression: 1.0,
     holdingWeight: 0.012,
     canLiquidate: true,
-    topUpRatio: 0.4,
+    topUpRatio: 0,
   },
   {
     id: 'retail_mob_1',
@@ -460,13 +515,12 @@ export const DEFAULT_BOT_PROFILES: BotProfile[] = [
     group: 'RETAIL',
     traderTier: 'RETAIL',
     strategy: 'RETAIL_MOB',
-    initialCash: 100_000_000_000,
-    skipPoolScale: true,
+    initialCash: 152_000_000_000,
     leverage: 1,
     creditLimit: 0,
     aggression: 1.0,
-    holdingWeight: 0.003,
+    holdingWeight: 0.105,
     canLiquidate: false,
-    topUpRatio: 0.5,
+    topUpRatio: 0,
   },
 ];

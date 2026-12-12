@@ -9,6 +9,7 @@ import {
   INDEX_SYMBOL,
 } from './config/stocks';
 import type { ChartViewMode, OrderBookSnapshot, OrderSide, OrderType, PerformanceStats, SectorId } from './types/market';
+import type { MacroRateType } from './config/news';
 
 /**
  * 決定報價顯示用的價格，以及要不要亮漲跌停燈。
@@ -34,7 +35,7 @@ const BASE_REAL_SPEED = 30; // 原本遊戲預設速度即為現實時間的 30x
 const DEFAULT_SPEED = 30;
 const FRAME_BUDGET_MS = 12;
 const MAX_PENDING_STEPS = 1560; // 約 1 個遊戲日
-const BOT_TICK_EVERY: Record<number, number> = { 1: 1, 10: 1, 30: 1, 100: 1, 300: 1 };
+const BOT_TICK_EVERY: Record<number, number> = { 1: 1, 10: 1, 30: 1, 100: 2, 300: 3 };
 
 const SECTOR_SHORT_NAME: Record<SectorId, string> = {
   SEMI: '半導體',
@@ -64,6 +65,8 @@ let isStepping = false;
 let flowOpenedByAuto = false;
 
 let chartHoverX: number | null = null;
+let chartVisibleCount = 100;
+let chartPanOffset = 0;
 let perfChartHoverX: number | null = null;
 let lastPerfFingerprint = '';
 let flowSelectedSymbol = INDEX_SYMBOL;
@@ -138,6 +141,39 @@ interface ConsoleAccountDetail {
   positions: Record<string, number | string>[];
 }
 
+interface ConsoleFlowRow {
+  代碼: string;
+  名稱: string;
+  單位: string;
+  玩家: number;
+  外資: number;
+  投信: number;
+  自營商: number;
+  主力: number;
+  散戶: number;
+}
+
+interface ConsoleAccountFlowRow {
+  代碼: string;
+  帳號ID: string;
+  角色: string;
+  名稱: string;
+  買進: number;
+  賣出: number;
+  淨買賣超: number;
+}
+
+interface ConsoleWhaleStateRow {
+  代碼: string;
+  帳號ID: string;
+  名稱: string;
+  狀態: string;
+  目前張數: number;
+  目標張數: number | string;
+  剩餘Tick: number;
+  冷卻至日: number | string;
+}
+
 declare global {
   interface Window {
     G1?: {
@@ -146,9 +182,17 @@ declare global {
       assets(): ConsoleAccountRow[];
       groups(): ConsoleGroupRow[];
       account(accountId: string): ConsoleAccountDetail | null;
+      flows(target?: string | number): ConsoleFlowRow[] | ConsoleAccountFlowRow[];
+      whales(target?: string): ConsoleWhaleStateRow[];
       ids(): string[];
       help(): void;
       金融海嘯(): void;
+      中東戰事(): void;
+      中東停火(): void;
+      升息循環(): void;
+      降息循環(): void;
+      央行決議(type?: MacroRateType): void;
+      超級循環(symbol?: string): void;
     };
   }
 }
@@ -300,6 +344,114 @@ function installConsoleApi(): void {
     return { summary, positions };
   };
 
+  const buildAccountFlowRows = (symbol?: string): ConsoleAccountFlowRow[] => {
+    const metaMap = new Map<string, { name: string; group: string }>([
+      [market.getDefaultPlayerId(), { name: '玩家（你）', group: 'PLAYER' }],
+      ...market.getBotProfiles().map((b): [string, { name: string; group: string }] => [
+        b.id,
+        { name: b.name, group: b.group },
+      ]),
+    ]);
+    return market
+      .getDailyAccountFlows(symbol)
+      .filter((r) => r.buyQty > 0 || r.sellQty > 0)
+      .map((r) => {
+        const meta = metaMap.get(r.accountId);
+        return {
+          代碼: r.symbol,
+          帳號ID: r.accountId,
+          角色: meta?.group ?? '-',
+          名稱: meta?.name ?? r.accountId,
+          買進: r.buyQty,
+          賣出: r.sellQty,
+          淨買賣超: r.netQty,
+        };
+      })
+      .sort((a, b) =>
+        symbol ? b.淨買賣超 - a.淨買賣超 : Math.abs(b.淨買賣超) - Math.abs(a.淨買賣超)
+      );
+  };
+
+  const flows = (target?: string | number): ConsoleFlowRow[] | ConsoleAccountFlowRow[] => {
+    if (typeof target === 'string') {
+      const sym = target.trim().toUpperCase();
+      const rows = buildAccountFlowRows(sym);
+      console.log(`G1.flows('${sym}') — 第 ${market.getGameClock().tradingDay} 天 各帳號 ID 買賣超（依淨買超排序）`);
+      console.table(rows);
+      return rows;
+    }
+
+    const day = typeof target === 'number' ? target : undefined;
+    const instruments = market
+      .getSelectableInstruments()
+      .filter((inst) => !market.isIndexSymbol(inst.symbol));
+    const groupRows: ConsoleFlowRow[] = instruments.map((inst) => {
+      const byGroup = new Map(
+        market.getDailyInstitutionalFlow(inst.symbol, day).map((r) => [r.group, r.netQty])
+      );
+      return {
+        代碼: inst.symbol,
+        名稱: inst.name,
+        單位: market.isFuturesSymbol(inst.symbol) ? '口' : '張',
+        玩家: byGroup.get('PLAYER') ?? 0,
+        外資: byGroup.get('FOREIGN') ?? 0,
+        投信: byGroup.get('TRUST') ?? 0,
+        自營商: byGroup.get('DEALER') ?? 0,
+        主力: byGroup.get('WHALE') ?? 0,
+        散戶: byGroup.get('RETAIL') ?? 0,
+      };
+    });
+    const label = day !== undefined ? `第 ${day} 天` : `第 ${market.getGameClock().tradingDay} 天（今日即時）`;
+    console.log(`G1.flows — ${label} 全標的六大角色淨買賣超（現貨：張／期貨：口）`);
+    console.table(groupRows);
+
+    if (day === undefined) {
+      const accRows = buildAccountFlowRows();
+      console.log(`G1.flows — 今日全市場各帳號 ID × 逐檔淨買賣超（依 |淨買超| 排序，抓拉漲停用）`);
+      console.table(accRows);
+      return accRows;
+    }
+    return groupRows;
+  };
+
+  const whales = (target?: string): ConsoleWhaleStateRow[] => {
+    const nameMap = new Map(market.getBotProfiles().map((b) => [b.id, b.name]));
+    const phaseLabel = (phase: string, dumpStage?: 'EARLY' | 'LATE'): string => {
+      if (phase === 'ACCUMULATE') return '吸籌 (ACCUMULATE)';
+      if (phase === 'PUMP') return '拉抬 (PUMP)';
+      if (phase === 'DUMP') return dumpStage === 'LATE' ? '出貨-後期 (DUMP)' : '出貨-前期 (DUMP)';
+      if (phase === 'COVER') return '回補 (COVER)';
+      if (phase === 'COOLDOWN') return '冷卻 (COOLDOWN)';
+      return phase;
+    };
+
+    const q = target?.trim();
+    const qUpper = q?.toUpperCase();
+    const raw = bot.getWhaleStatesSnapshot();
+    const filtered = raw.filter((r) => {
+      if (!q) return r.qty !== 0 || r.phase !== 'COOLDOWN' || (r.cooldownUntilDay ?? 0) > 0;
+      return r.symbol === qUpper || r.accountId === q;
+    });
+
+    const rows: ConsoleWhaleStateRow[] = filtered
+      .map((r) => ({
+        代碼: r.symbol,
+        帳號ID: r.accountId,
+        名稱: nameMap.get(r.accountId) ?? r.accountId,
+        狀態: phaseLabel(r.phase, r.dumpStage),
+        目前張數: r.qty,
+        目標張數: r.targetLots ?? '-',
+        剩餘Tick: r.ticksLeft,
+        冷卻至日: r.cooldownUntilDay ?? '-',
+      }))
+      .sort((a, b) => a.代碼.localeCompare(b.代碼) || Math.abs(b.目前張數) - Math.abs(a.目前張數));
+
+    const label = q ? `篩選：${q}` : '全場運作中／持倉／冷卻中';
+    console.log(`G1.whales — 第 ${market.getGameClock().tradingDay} 天 主力與對沖基金狀態（${label}）`);
+    console.table(rows);
+    return rows;
+  };
+
   const help = (): void => {
     console.log(
       [
@@ -307,8 +459,19 @@ function installConsoleApi(): void {
         '  G1.assets()        全場帳戶資產表（億元；維持率＝淨值／總名目部位）',
         '  G1.groups()        按角色合計（玩家／外資／投信／自營商／主力／散戶）',
         '  G1.account(id)     單一帳戶明細＋逐檔部位（金額單位：元）',
+        '  G1.flows()         今日全標的各角色彙總 ＋ 全帳號 ID 逐檔買賣超',
+        "  G1.flows('1001')   指定個股今日每個帳號 ID 的買進／賣出／淨買賣超",
+        '  G1.flows(2)        查詢第 2 天歷史六大角色買賣超',
+        '  G1.whales()        查看各主力／對沖基金目前狀態（吸籌／拉抬／出貨／冷卻）',
+        "  G1.whales('1001')  查看指定個股或帳號 ID 的主力／對沖基金狀態",
         '  G1.ids()           列出所有帳戶 id',
         '  G1.金融海嘯()      觸發金融海嘯（估值打折＋恐慌轉空＋主力倒貨）',
+        '  G1.中東戰事()      觸發中東戰事（非航運利空 -0.73／航運利多 +0.65）',
+        '  G1.中東停火()      結束中東戰事並觸發停火大利多（+0.95）',
+        '  G1.升息循環()      啟動 60 天升息循環（提高升息機率）',
+        '  G1.降息循環()      啟動 60 天降息循環（提高降息機率）',
+        "  G1.央行決議(type?) 召開央行決議（可選 'HIKE_1'|'HIKE_2'|'HIKE_3'|'HOLD'|'CUT_1'|'CUT_2'|'CUT_3'）",
+        "  G1.超級循環(sym?)  觸發漲價缺貨超級循環（預設隨機抽 1010/1015/1018）",
         '  G1.market / G1.bot 原始物件（進階除錯）',
       ].join('\n')
     );
@@ -321,6 +484,31 @@ function installConsoleApi(): void {
   };
   (window as unknown as { 金融海嘯: () => void }).金融海嘯 = 金融海嘯;
 
+  const 中東戰事 = (): void => {
+    const headline = market.triggerMiddleEastWar();
+    console.info(headline);
+  };
+  const 中東停火 = (): void => {
+    const headline = market.triggerMiddleEastPeace();
+    console.info(headline);
+  };
+  const 升息循環 = (): void => {
+    const headline = market.triggerRateCycle('HIKE');
+    console.info(headline);
+  };
+  const 降息循環 = (): void => {
+    const headline = market.triggerRateCycle('CUT');
+    console.info(headline);
+  };
+  const 央行決議 = (type?: MacroRateType): void => {
+    const headline = market.triggerMacroRateDecision(type);
+    console.info(headline);
+  };
+  const 超級循環 = (symbol?: string): void => {
+    const headline = market.triggerSuperCycle(symbol);
+    console.info(headline);
+  };
+
   window.G1 = {
     get market() {
       return market;
@@ -331,9 +519,17 @@ function installConsoleApi(): void {
     assets,
     groups,
     account,
+    flows,
+    whales,
     ids,
     help,
     金融海嘯,
+    中東戰事,
+    中東停火,
+    升息循環,
+    降息循環,
+    央行決議,
+    超級循環,
   };
   console.info('G1 除錯指令已就緒：打 G1.help() 看用法');
 }
@@ -352,6 +548,8 @@ function boot() {
   const flowDayNextBtn = document.getElementById('btn-flow-day-next') as HTMLButtonElement;
   const flowTheadEl = document.getElementById('flow-thead') as HTMLTableSectionElement;
   const flowTbodyEl = document.getElementById('flow-tbody') as HTMLTableSectionElement;
+  const brokerFlowSectionEl = document.getElementById('broker-flow-section') as HTMLDivElement;
+  const brokerFlowTbodyEl = document.getElementById('broker-flow-tbody') as HTMLTableSectionElement;
   const flowTitleEl = document.getElementById('flow-title') as HTMLDivElement;
   const flowSubtitleEl = document.getElementById('flow-subtitle') as HTMLDivElement;
 
@@ -372,6 +570,14 @@ function boot() {
   const tradesModalTitleEl = document.getElementById('trades-modal-title') as HTMLDivElement;
   const tradesModalTbodyEl = document.getElementById('trades-modal-tbody') as HTMLTableSectionElement;
 
+  const overviewModal = document.getElementById('overview-modal') as HTMLDivElement;
+  const overviewTbodyEl = document.getElementById('overview-tbody') as HTMLTableSectionElement;
+  const overviewWrapEl = document.getElementById('overview-table-wrap') as HTMLDivElement;
+  const overviewTheadRow = document.getElementById('overview-thead-row') as HTMLTableRowElement;
+  type OverviewSortKey = 'symbol' | 'name' | 'price' | 'pct' | 'vol' | 'pct3d' | 'pct10d';
+  let overviewSortKey: OverviewSortKey = 'symbol';
+  let overviewSortDir: 'asc' | 'desc' = 'asc';
+
   const symbolSelect = document.getElementById('symbol-select') as HTMLSelectElement;
   const leverageSelect = document.getElementById('leverage-select') as HTMLSelectElement;
   const leverageWrapEl = document.getElementById('leverage-wrap') as HTMLDivElement;
@@ -382,7 +588,6 @@ function boot() {
   const qtyInput = document.getElementById('order-qty') as HTMLInputElement;
   const typeSelect = document.getElementById('order-type') as HTMLSelectElement;
   const postOnlyCheckbox = document.getElementById('post-only') as HTMLInputElement;
-  const actualSpeedLabelEl = document.getElementById('actual-speed-label') as HTMLSpanElement;
   const msgEl = document.getElementById('msg')!;
 
   const qhBadgeEl = document.getElementById('qh-badge')!;
@@ -442,8 +647,25 @@ function boot() {
     fillOrderPrice(activeP);
   };
 
+  const tradesModalSubtitleEl = document.getElementById('trades-modal-subtitle')!;
+  const tradesModalTheadRowEl = document.getElementById('trades-modal-thead-row')!;
+  const btnTradesTabTape = document.getElementById('btn-trades-tab-tape') as HTMLButtonElement;
+  const btnTradesTabProfile = document.getElementById('btn-trades-tab-profile') as HTMLButtonElement;
+  let tradesModalTab: 'TAPE' | 'PROFILE' = 'TAPE';
+
+  function syncTradesTabButtons() {
+    const isTape = tradesModalTab === 'TAPE';
+    btnTradesTabTape.style.borderColor = isTape ? '#38bdf8' : '#2b3447';
+    btnTradesTabTape.style.background = isTape ? 'rgba(56,189,248,0.2)' : '#1b2333';
+    btnTradesTabTape.style.color = isTape ? '#e0f2fe' : '#94a3b8';
+    btnTradesTabProfile.style.borderColor = !isTape ? '#38bdf8' : '#2b3447';
+    btnTradesTabProfile.style.background = !isTape ? 'rgba(56,189,248,0.2)' : '#1b2333';
+    btnTradesTabProfile.style.color = !isTape ? '#e0f2fe' : '#94a3b8';
+  }
+
   function renderTradesModal() {
     if (!gameStarted) return;
+    syncTradesTabButtons();
     if (market.isIndexSymbol(currentSymbol)) {
       tradesModalTitleEl.textContent = `🕒 ${currentSymbol} 指數無逐筆成交明細`;
       tradesModalTbodyEl.innerHTML =
@@ -452,8 +674,60 @@ function boot() {
     }
 
     const unit = market.isFuturesSymbol(currentSymbol) ? '口' : '張';
+    if (tradesModalTab === 'PROFILE') {
+      const levels = market.getDailyPriceVolumeDistribution(currentSymbol);
+      const totalDayVol = levels.reduce((s, r) => s + r.totalQty, 0);
+      const maxLevelVol = levels.reduce((m, r) => Math.max(m, r.totalQty), 1);
+      const ob = market.getOrderBook(currentSymbol);
+      const intradayPts = market.getIntradayPoints(currentSymbol);
+      const openPrice = intradayPts.length > 0 ? intradayPts[0].price : null;
+      tradesModalTitleEl.textContent = `📊 ${currentSymbol} 當日全天分價量表（總成交 ${totalDayVol.toLocaleString()} ${unit}）`;
+      tradesModalSubtitleEl.textContent = '依成交價由高到低排列（★＝現價、開＝開盤價、紅＝外盤買、綠＝內盤賣、灰＝集合競價；點擊列可帶入價格）';
+      tradesModalTheadRowEl.innerHTML =
+        '<th>成交價</th><th>總量</th><th>佔比</th><th>外盤買 / 內盤賣</th><th>量能分布</th>';
+
+      if (levels.length === 0) {
+        tradesModalTbodyEl.innerHTML =
+          '<tr><td colspan="5" style="text-align:center;color:#8b98b8;padding:18px;">今日尚無成交紀錄</td></tr>';
+        return;
+      }
+
+      tradesModalTbodyEl.innerHTML = levels
+        .map((r) => {
+          const sharePct = totalDayVol > 0 ? ((r.totalQty / totalDayVol) * 100).toFixed(1) : '0.0';
+          const barW = Math.max(2, (r.totalQty / maxLevelVol) * 100);
+          const buyW = r.totalQty > 0 ? (r.buyQty / r.totalQty) * barW : 0;
+          const sellW = r.totalQty > 0 ? (r.sellQty / r.totalQty) * barW : 0;
+          const neutW = Math.max(0, barW - buyW - sellW);
+          const isLast = Math.abs(r.price - ob.lastPrice) < 1e-6;
+          const isOpen = openPrice !== null && Math.abs(r.price - openPrice) < 1e-6;
+          const openBadge = isOpen
+            ? ' <span style="display:inline-block;padding:0 4px;border-radius:3px;background:rgba(56,189,248,0.22);color:#38bdf8;font-size:11px;font-weight:700;">開</span>'
+            : '';
+          const priceTag = `${r.price.toFixed(2)}${isLast ? ' ★' : ''}${openBadge}`;
+          return `<tr class="clickable-trade-row" data-price="${r.price}" title="點擊帶入成交價 ${r.price.toFixed(2)}">
+            <td style="font-weight:${isLast ? '700' : '500'};color:${isLast ? '#fbbf24' : '#e6ebf5'};">${priceTag}</td>
+            <td style="font-weight:600;">${r.totalQty.toLocaleString()} ${unit}</td>
+            <td style="color:#94a3b8;">${sharePct}%</td>
+            <td><span class="tick-up">${r.buyQty.toLocaleString()}</span> / <span class="tick-down">${r.sellQty.toLocaleString()}</span></td>
+            <td style="min-width:160px;">
+              <div style="display:flex;height:10px;width:100%;background:#0f1624;border-radius:3px;overflow:hidden;">
+                <div style="width:${buyW.toFixed(1)}%;background:#ff4d4f;"></div>
+                <div style="width:${sellW.toFixed(1)}%;background:#18c964;"></div>
+                <div style="width:${neutW.toFixed(1)}%;background:#64748b;"></div>
+              </div>
+            </td>
+          </tr>`;
+        })
+        .join('');
+      return;
+    }
+
     const trades = market.getRecentTrades(currentSymbol, 150);
     tradesModalTitleEl.textContent = `🕒 ${currentSymbol} 過去 ${trades.length} 筆逐筆成交明細（上限 150 筆）`;
+    tradesModalSubtitleEl.textContent = '由新到舊排列（點擊任一成交列可快速帶入價格至下單框）';
+    tradesModalTheadRowEl.innerHTML =
+      '<th>時間</th><th>買價</th><th>賣價</th><th>成交價</th><th>內外盤</th><th>量能</th>';
 
     if (trades.length === 0) {
       tradesModalTbodyEl.innerHTML =
@@ -490,6 +764,15 @@ function boot() {
       })
       .join('');
   }
+
+  btnTradesTabTape.onclick = () => {
+    tradesModalTab = 'TAPE';
+    renderTradesModal();
+  };
+  btnTradesTabProfile.onclick = () => {
+    tradesModalTab = 'PROFILE';
+    renderTradesModal();
+  };
 
   document.getElementById('btn-open-trades')!.onclick = () => {
     if (!gameStarted || market.isIndexSymbol(currentSymbol)) return;
@@ -772,32 +1055,45 @@ function boot() {
     perfModal.style.display = 'none';
   };
 
+  let newsCategoryFilter: 'ALL' | 'EARNINGS' | 'OTHER' = 'ALL';
+  const newsFilterBarEl = document.getElementById('news-filter-bar') as HTMLDivElement;
+
+  newsFilterBarEl.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-news-cat]');
+    if (!btn) return;
+    newsCategoryFilter = (btn.dataset.newsCat as 'ALL' | 'EARNINGS' | 'OTHER') ?? 'ALL';
+    newsFilterBarEl.querySelectorAll<HTMLButtonElement>('button[data-news-cat]').forEach((el) => {
+      el.classList.toggle('active', el === btn);
+    });
+    renderNewsModal();
+  });
+
   function renderNewsModal() {
     if (!gameStarted) return;
-    const feed = market.getNewsFeed(30);
+    const allFeed = market.getNewsFeed(50);
+    const feed =
+      newsCategoryFilter === 'EARNINGS'
+        ? allFeed.filter((item) => item.category === 'EARNINGS')
+        : newsCategoryFilter === 'OTHER'
+          ? allFeed.filter((item) => item.category !== 'EARNINGS')
+          : allFeed;
     if (feed.length === 0) {
       newsListEl.innerHTML =
-        '<div style="color:#8b98b8;text-align:center;padding:24px;">目前尚無重大消息紀錄（將於 Day 15 迎來首次全市場月營收公布）</div>';
+        allFeed.length === 0
+          ? '<div style="color:#8b98b8;text-align:center;padding:24px;">目前尚無重大消息紀錄（將於 Day 15 迎來首次全市場月營收公布）</div>'
+          : '<div style="color:#8b98b8;text-align:center;padding:24px;">此分類目前尚無消息紀錄</div>';
       return;
     }
     newsListEl.innerHTML = feed
       .map((item) => {
         const meta = CATEGORY_META[item.category] ?? { label: '快訊', bg: '#25334d' };
-        const borderCol =
-          item.sentimentScore > 0.05 ? '#ff4d4f' : item.sentimentScore < -0.05 ? '#18c964' : '#4dabf7';
-        const sentText =
-          item.sentimentScore > 0.05
-            ? `利多 (+${item.sentimentScore.toFixed(2)})`
-            : item.sentimentScore < -0.05
-              ? `利空 (${item.sentimentScore.toFixed(2)})`
-              : '中性 (0.00)';
-        return `<div class="news-card" style="border-left-color:${borderCol};">
+        return `<div class="news-card" style="border-left-color:#3b82f6;">
           <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:#8b98b8;margin-bottom:4px;">
             <div>
               <span class="news-badge" style="background:${meta.bg};color:#fff;margin-right:6px;">${meta.label}</span>
               <span style="color:#ffd54f;font-weight:bold;">[${item.targetLabel}]</span>
             </div>
-            <div>Day ${item.day} ${item.timeLabel} ｜ <span style="color:${borderCol};font-weight:bold;">${sentText}</span></div>
+            <div>Day ${item.day} ${item.timeLabel}</div>
           </div>
           <div style="font-size:13px;color:#f1f5f9;line-height:1.45;">${item.headline}</div>
         </div>`;
@@ -813,12 +1109,15 @@ function boot() {
     newsModal.style.display = 'none';
   };
 
+  const THREE_INST_GROUPS = new Set(['FOREIGN', 'TRUST', 'DEALER']);
+
   function renderFlowModalContent() {
     if (!gameStarted) return;
     const clock = market.getGameClock();
     const isClosed = clock.session === 'CLOSED';
     const realRemSec = Math.ceil((clock.remainingRealSec * BASE_REAL_SPEED) / speed);
     const historyDays = market.getAvailableFlowDays();
+    const hasPublishedDay = isClosed || historyDays.length > 0;
 
     if (flowSelectedDay !== null && !historyDays.includes(flowSelectedDay)) {
       flowSelectedDay = null;
@@ -826,28 +1125,31 @@ function boot() {
 
     const oldestAvailableDay =
       historyDays.length > 0 ? historyDays[historyDays.length - 1] : clock.tradingDay;
+    const latestPublishedDay = isClosed
+      ? clock.tradingDay
+      : historyDays.length > 0
+        ? historyDays[0]
+        : clock.tradingDay;
     const minDay = Math.max(1, oldestAvailableDay);
-    const maxDay = Math.max(minDay, clock.tradingDay);
+    const maxDay = Math.max(minDay, latestPublishedDay);
     const activeDay =
       flowSelectedDay === null
         ? maxDay
         : Math.max(minDay, Math.min(maxDay, flowSelectedDay));
 
-    flowSelectedDay = activeDay === maxDay ? null : activeDay;
+    flowSelectedDay = isClosed && activeDay === maxDay ? null : activeDay;
 
-    flowTitleEl.textContent =
-      flowSelectedDay !== null
-        ? `📊 第 ${flowSelectedDay} 天 歷史籌碼買賣超日報（六大角色）`
-        : isClosed
-          ? `📊 第 ${clock.tradingDay} 天 盤後籌碼買賣超日報（六大角色）`
-          : `📊 第 ${clock.tradingDay} 天 盤中即時籌碼買賣超（六大角色）`;
+    flowTitleEl.textContent = !hasPublishedDay
+      ? `📊 第 ${clock.tradingDay} 天 盤後三大法人買賣超日報`
+      : isClosed && activeDay === clock.tradingDay
+        ? `📊 第 ${clock.tradingDay} 天 盤後三大法人買賣超日報`
+        : `📊 第 ${activeDay} 天 歷史三大法人買賣超日報`;
 
-    flowSubtitleEl.textContent =
-      flowSelectedDay !== null
-        ? `檢視歷史交易日（第 ${flowSelectedDay} 天）封存籌碼紀錄（保留近 60 日）`
-        : isClosed
-          ? `盤後休息結算中（剩 ${realRemSec}s 自動進入次日交易）`
-          : `目前時段：${clock.sessionLabel}（權值看外資｜中型看投信與主力｜小型看主力｜自營商避險短沖）`;
+    flowSubtitleEl.textContent = !hasPublishedDay
+      ? `目前時段：${clock.sessionLabel}（今日三大法人買賣超將於 13:30 盤後公布）`
+      : isClosed && activeDay === clock.tradingDay
+        ? `盤後休息結算中（剩 ${realRemSec}s 自動進入次日交易）`
+        : `檢視已盤後公布之三大法人買賣超（第 ${activeDay} 天；今日盤中不即時更新）`;
 
     if (flowSymbolSelect.value !== flowSelectedSymbol) {
       flowSymbolSelect.value = flowSelectedSymbol;
@@ -860,16 +1162,23 @@ function boot() {
     flowDaySliderEl.min = String(minDay);
     flowDaySliderEl.max = String(maxDay);
     flowDaySliderEl.value = String(activeDay);
-    flowDaySliderEl.disabled = minDay === maxDay;
-    flowDayPrevBtn.disabled = activeDay <= minDay;
-    flowDayNextBtn.disabled = activeDay >= maxDay;
-    flowDayLabelEl.textContent =
-      flowSelectedDay === null ? `第 ${maxDay} 天（今日即時）` : `第 ${activeDay} 天`;
+    flowDaySliderEl.disabled = !hasPublishedDay || minDay === maxDay;
+    flowDayPrevBtn.disabled = !hasPublishedDay || activeDay <= minDay;
+    flowDayNextBtn.disabled = !hasPublishedDay || activeDay >= maxDay;
+    flowDayLabelEl.textContent = !hasPublishedDay
+      ? `第 ${clock.tradingDay} 天（待盤後公布）`
+      : isClosed && activeDay === clock.tradingDay
+        ? `第 ${activeDay} 天（今日盤後）`
+        : `第 ${activeDay} 天`;
 
-    const rows = market.getDailyInstitutionalFlow(
-      flowSelectedSymbol,
-      flowSelectedDay ?? undefined
-    );
+    const queryDay = !hasPublishedDay
+      ? -1
+      : isClosed && activeDay === clock.tradingDay
+        ? undefined
+        : activeDay;
+    const rows = market
+      .getDailyInstitutionalFlow(flowSelectedSymbol, queryDay)
+      .filter((r) => THREE_INST_GROUPS.has(r.group));
     const isAggregatedIndex = market.isIndexSymbol(flowSelectedSymbol);
 
     if (isAggregatedIndex) {
@@ -885,16 +1194,16 @@ function boot() {
           const netCls = r.netAmount > 1000 ? 'c-up' : r.netAmount < -1000 ? 'c-down' : 'c-flat';
           const netBillions = r.netAmount / 100_000_000;
           const netPrefix = netBillions > 0.0001 ? '+' : '';
-          const roleHighlight = r.group === 'PLAYER' ? 'color:#ffd54f;font-weight:bold;' : 'font-weight:600;';
 
           return `<tr>
-            <td style="${roleHighlight}">${r.label}</td>
+            <td style="font-weight:600;">${r.label}</td>
             <td class="c-up">${formatBillions(r.buyAmount)}</td>
             <td class="c-down">${formatBillions(r.sellAmount)}</td>
             <td class="${netCls}" style="font-weight:bold;">${netPrefix}${netBillions.toFixed(2)} 億</td>
           </tr>`;
         })
         .join('');
+      brokerFlowSectionEl.style.display = 'none';
     } else {
       const unit = market.isFuturesSymbol(flowSelectedSymbol) ? '口' : '張';
       flowTheadEl.innerHTML = `<tr>
@@ -912,10 +1221,9 @@ function boot() {
           const netPrefix = r.netQty > 0 ? '+' : '';
           const buyAvgText = r.buyQty > 0 ? r.avgBuyPrice.toFixed(2) : '-';
           const sellAvgText = r.sellQty > 0 ? r.avgSellPrice.toFixed(2) : '-';
-          const roleHighlight = r.group === 'PLAYER' ? 'color:#ffd54f;font-weight:bold;' : 'font-weight:600;';
 
           return `<tr>
-            <td style="${roleHighlight}">${r.label}</td>
+            <td style="font-weight:600;">${r.label}</td>
             <td class="c-up">${r.buyQty.toLocaleString()} ${unit}</td>
             <td>${buyAvgText}</td>
             <td class="c-down">${r.sellQty.toLocaleString()} ${unit}</td>
@@ -924,6 +1232,44 @@ function boot() {
           </tr>`;
         })
         .join('');
+
+      if (market.isFuturesSymbol(flowSelectedSymbol)) {
+        brokerFlowSectionEl.style.display = 'none';
+      } else {
+        const brokerRows = market.getDailyBrokerFlows(flowSelectedSymbol, queryDay);
+        const topBuyBrokers = brokerRows.filter((r) => r.netQty > 0).slice(0, 3);
+        const topSellBrokers = brokerRows
+          .filter((r) => r.netQty < 0)
+          .sort((a, b) => a.netQty - b.netQty)
+          .slice(0, 3);
+        brokerFlowSectionEl.style.display = 'block';
+        brokerFlowTbodyEl.innerHTML = [0, 1, 2]
+          .map((idx) => {
+            const b = topBuyBrokers[idx];
+            const s = topSellBrokers[idx];
+            const bName = b
+              ? `${b.name} <span style="font-size:11px;color:${b.region === 'FOREIGN' ? '#f59e0b' : '#60a5fa'};">(${b.region === 'FOREIGN' ? '外' : '內'})</span>`
+              : '<span style="color:#64748b;">-</span>';
+            const bNet = b ? `+${b.netQty.toLocaleString()} 張` : '-';
+            const bAvg = b && b.buyQty > 0 ? b.avgBuyPrice.toFixed(2) : '-';
+            const sName = s
+              ? `${s.name} <span style="font-size:11px;color:${s.region === 'FOREIGN' ? '#f59e0b' : '#60a5fa'};">(${s.region === 'FOREIGN' ? '外' : '內'})</span>`
+              : '<span style="color:#64748b;">-</span>';
+            const sNet = s ? `${s.netQty.toLocaleString()} 張` : '-';
+            const sAvg = s && s.sellQty > 0 ? s.avgSellPrice.toFixed(2) : '-';
+
+            return `<tr>
+              <td style="color:#8b98b8;">#${idx + 1}</td>
+              <td style="font-weight:600;">${bName}</td>
+              <td class="${b ? 'c-up' : 'c-flat'}" style="font-weight:bold;">${bNet}</td>
+              <td>${bAvg}</td>
+              <td style="font-weight:600;">${sName}</td>
+              <td class="${s ? 'c-down' : 'c-flat'}" style="font-weight:bold;">${sNet}</td>
+              <td>${sAvg}</td>
+            </tr>`;
+          })
+          .join('');
+      }
     }
   }
 
@@ -944,7 +1290,8 @@ function boot() {
     if (!gameStarted) return;
     const picked = Number(flowDaySliderEl.value);
     const maxDay = Number(flowDaySliderEl.max);
-    flowSelectedDay = picked >= maxDay ? null : picked;
+    const isClosed = market.getGameClock().session === 'CLOSED';
+    flowSelectedDay = isClosed && picked >= maxDay ? null : picked;
     renderFlowModalContent();
   };
   flowDayPrevBtn.onclick = () => {
@@ -960,9 +1307,10 @@ function boot() {
     if (!gameStarted) return;
     const cur = Number(flowDaySliderEl.value);
     const maxDay = Number(flowDaySliderEl.max);
+    const isClosed = market.getGameClock().session === 'CLOSED';
     if (cur < maxDay) {
       const next = cur + 1;
-      flowSelectedDay = next >= maxDay ? null : next;
+      flowSelectedDay = isClosed && next >= maxDay ? null : next;
       renderFlowModalContent();
     }
   };
@@ -980,10 +1328,72 @@ function boot() {
     chartHoverX = (clientX - rect.left) * scaleX;
   }
 
-  canvas.addEventListener('mousemove', (e) => updateChartPointer(e.clientX));
-  canvas.addEventListener('mousedown', (e) => updateChartPointer(e.clientX));
+  let isDraggingChart = false;
+  let dragStartX = 0;
+  let dragStartPan = 0;
+
+  canvas.addEventListener('mousemove', (e) => {
+    updateChartPointer(e.clientX);
+    if (isDraggingChart && currentViewMode !== 'INTRADAY') {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0) {
+        const plotW = Math.max(100, canvas.width - 68);
+        const dxCanvas = (e.clientX - dragStartX) * (canvas.width / rect.width);
+        const barSlot = plotW / Math.max(chartVisibleCount, 15);
+        const deltaBars = Math.round(dxCanvas / barSlot);
+        const maxPan = Math.max(0, market.getCandles(currentSymbol, 360, currentViewMode).length - chartVisibleCount);
+        chartPanOffset = Math.max(0, Math.min(maxPan, dragStartPan + deltaBars));
+      }
+    }
+  });
+  canvas.addEventListener('mousedown', (e) => {
+    updateChartPointer(e.clientX);
+    if (e.button === 0 && currentViewMode !== 'INTRADAY') {
+      isDraggingChart = true;
+      dragStartX = e.clientX;
+      dragStartPan = chartPanOffset;
+    }
+  });
+  window.addEventListener('mouseup', () => {
+    isDraggingChart = false;
+  });
   canvas.addEventListener('mouseleave', () => {
     chartHoverX = null;
+  });
+  canvas.addEventListener(
+    'wheel',
+    (e) => {
+      if (currentViewMode === 'INTRADAY') return;
+      e.preventDefault();
+      const totalAvail = market.getCandles(currentSymbol, 360, currentViewMode).length;
+      const minCount = 10;
+      const maxCount = Math.max(minCount, Math.min(240, totalAvail || 240));
+      const effectiveOld = Math.min(chartVisibleCount, maxCount);
+      const step = Math.max(2, Math.round(effectiveOld * 0.16));
+      const nextCount =
+        e.deltaY < 0
+          ? Math.max(minCount, effectiveOld - step)
+          : Math.min(maxCount, effectiveOld + step);
+      if (nextCount === chartVisibleCount && nextCount === effectiveOld) return;
+
+      // 若已往左平移查看歷史，依游標相對位置保持錨點比例；靠右最新時維持貼齊右側
+      if (chartPanOffset > 0) {
+        const rect = canvas.getBoundingClientRect();
+        const plotW = Math.max(100, canvas.width - 68);
+        const pointerX = rect.width > 0 ? (e.clientX - rect.left) * (canvas.width / rect.width) : plotW;
+        const rightRatio = Math.max(0, Math.min(1, 1 - pointerX / plotW));
+        const deltaCount = effectiveOld - nextCount;
+        const maxPan = Math.max(0, totalAvail - nextCount);
+        chartPanOffset = Math.max(0, Math.min(maxPan, Math.round(chartPanOffset + deltaCount * rightRatio)));
+      }
+      chartVisibleCount = nextCount;
+    },
+    { passive: false }
+  );
+  canvas.addEventListener('dblclick', () => {
+    if (currentViewMode === 'INTRADAY') return;
+    chartVisibleCount = 100;
+    chartPanOffset = 0;
   });
   canvas.addEventListener(
     'touchstart',
@@ -1114,7 +1524,6 @@ function boot() {
     pendingSteps = 0;
     stepCounter = 0;
     syncSpeedButtons();
-    actualSpeedLabelEl.style.display = 'none';
 
     if (savedSnapshot) {
       market.importSnapshotData(savedSnapshot);
@@ -1173,6 +1582,7 @@ function boot() {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-tf]');
     if (!btn) return;
     currentViewMode = btn.dataset.tf as ChartViewMode;
+    chartPanOffset = 0;
     document.querySelectorAll('#tf-group .btn-tf').forEach((el) => {
       el.classList.toggle('active', el === btn);
     });
@@ -1186,9 +1596,6 @@ function boot() {
     speed = nextSpeed;
     pendingSteps = 0;
     syncSpeedButtons();
-    if (speed <= DEFAULT_SPEED) {
-      actualSpeedLabelEl.style.display = 'none';
-    }
   };
 
   symbolSelect.onchange = () => {
@@ -1303,6 +1710,144 @@ function boot() {
     }
   };
 
+  function renderOverviewModal() {
+    if (!gameStarted) return;
+    const clock = market.getGameClock();
+    const historyDays = market.getAvailableFlowDays();
+    const prevDay = historyDays.length > 0 ? historyDays[0] : null;
+
+    const calcMultiDayPct = (sym: string, currPx: number, days: number, sref: number): number | null => {
+      if (currPx <= 0) return null;
+      const candles = market.getCandles(sym, days + 3, '1D');
+      if (candles.length === 0) {
+        return sref > 0 ? ((currPx - sref) / sref) * 100 : null;
+      }
+      const hasTodayCandle = candles.length >= clock.tradingDay || clock.session !== 'PRE_OPEN';
+      const completedCount = hasTodayCandle ? candles.length - 1 : candles.length;
+      const baseIdx = completedCount - days;
+      const basePrice =
+        baseIdx >= 0 ? candles[baseIdx].close : candles[0].open > 0 ? candles[0].open : sref;
+      return basePrice > 0 ? ((currPx - basePrice) / basePrice) * 100 : null;
+    };
+    const fmtPctCell = (v: number | null): string => {
+      if (v === null || !Number.isFinite(v)) return '<span class="c-flat">-</span>';
+      const cls = v > 0.005 ? 'c-up' : v < -0.005 ? 'c-down' : 'c-flat';
+      const sign = v > 0 ? '+' : '';
+      return `<span class="${cls}">${sign}${v.toFixed(2)}%</span>`;
+    };
+    const renderChipCell = (sym: string): string => {
+      if (prevDay === null) {
+        return '<span class="c-flat">中立</span>';
+      }
+      const flows = market.getDailyInstitutionalFlow(sym, prevDay);
+      const totalTurnover = flows.reduce((sum, r) => sum + r.buyAmount, 0);
+      if (totalTurnover <= 0) {
+        return '<span class="c-flat">中立</span>';
+      }
+      const instWhaleNet = flows
+        .filter((r) => r.group === 'FOREIGN' || r.group === 'TRUST' || r.group === 'DEALER' || r.group === 'WHALE')
+        .reduce((sum, r) => sum + r.netAmount, 0);
+      const conc = instWhaleNet / totalTurnover;
+      const tip = `第 ${prevDay} 天集中度 ${(conc * 100).toFixed(1)}%`;
+      if (conc > 0.1) return `<span class="c-up" style="font-weight:bold;" title="${tip}">大買</span>`;
+      if (conc < -0.1) return `<span class="c-down" style="font-weight:bold;" title="${tip}">大賣</span>`;
+      return `<span class="c-flat" title="${tip}">中立</span>`;
+    };
+
+    const list = market.getRegisteredSymbols().filter((s) => !s.isFutures);
+    const savedScrollTop = overviewWrapEl.scrollTop;
+    const rows = list.map((s) => {
+      const sob = market.getOrderBook(s.symbol);
+      const sref = market.getRefPrice(s.symbol);
+      const { activePrice: sActive, isLimitUp: sUp, isLimitDown: sDown } = resolveQuoteLamp(sob);
+      const spct = sref > 0 ? ((sActive - sref) / sref) * 100 : 0;
+      const vol = market.getDailyInstitutionalFlow(s.symbol).reduce((sum, r) => sum + r.buyQty, 0);
+      const pct3d = calcMultiDayPct(s.symbol, sActive, 3, sref);
+      const pct10d = calcMultiDayPct(s.symbol, sActive, 10, sref);
+      return {
+        symbol: s.symbol,
+        name: s.name,
+        price: sActive,
+        pct: spct,
+        vol,
+        pct3d,
+        pct10d,
+        isLimitUp: sUp,
+        isLimitDown: sDown,
+      };
+    });
+
+    const dirMul = overviewSortDir === 'asc' ? 1 : -1;
+    rows.sort((a, b) => {
+      if (overviewSortKey === 'symbol') return a.symbol.localeCompare(b.symbol) * dirMul;
+      if (overviewSortKey === 'name') return a.name.localeCompare(b.name, 'zh-Hant') * dirMul;
+      const av = a[overviewSortKey];
+      const bv = b[overviewSortKey];
+      if (av === null && bv === null) return 0;
+      if (av === null) return 1;
+      if (bv === null) return -1;
+      return (av - bv) * dirMul;
+    });
+
+    overviewTbodyEl.innerHTML = rows
+      .map((r) => {
+        const priceCls = r.pct > 0.005 ? 'c-up' : r.pct < -0.005 ? 'c-down' : 'c-flat';
+        const lampCls = r.isLimitUp ? 'overview-limit-up' : r.isLimitDown ? 'overview-limit-down' : '';
+        return `<tr class="clickable-overview-row" data-switch-symbol="${r.symbol}">
+          <td class="${lampCls}">${r.symbol}</td>
+          <td class="${lampCls}">${r.name}</td>
+          <td class="${priceCls} ${lampCls}">${r.price.toFixed(2)}</td>
+          <td class="${lampCls}">${fmtPctCell(r.pct)}</td>
+          <td class="${lampCls}">${r.vol.toLocaleString()} 張</td>
+          <td class="${lampCls}">${fmtPctCell(r.pct3d)}</td>
+          <td class="${lampCls}">${fmtPctCell(r.pct10d)}</td>
+          <td>${renderChipCell(r.symbol)}</td>
+        </tr>`;
+      })
+      .join('');
+    overviewWrapEl.scrollTop = savedScrollTop;
+  }
+
+  overviewTheadRow.onclick = (e) => {
+    const th = (e.target as HTMLElement).closest('th[data-sort-key]') as HTMLElement | null;
+    if (!th) return;
+    const key = th.dataset.sortKey as OverviewSortKey;
+    if (overviewSortKey === key) {
+      overviewSortDir = overviewSortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      overviewSortKey = key;
+      overviewSortDir = key === 'symbol' || key === 'name' ? 'asc' : 'desc';
+    }
+    overviewTheadRow.querySelectorAll('th[data-sort-key]').forEach((el) => {
+      const ind = el.querySelector('.sort-ind');
+      if (ind) {
+        ind.textContent = (el as HTMLElement).dataset.sortKey === overviewSortKey
+          ? overviewSortDir === 'asc' ? '▲' : '▼'
+          : '';
+      }
+    });
+    renderOverviewModal();
+  };
+
+  document.getElementById('btn-open-overview')!.onclick = () => {
+    if (!gameStarted) return;
+    renderOverviewModal();
+    overviewModal.style.display = 'flex';
+  };
+  document.getElementById('btn-overview-close')!.onclick = () => {
+    overviewModal.style.display = 'none';
+  };
+  overviewTbodyEl.onmousedown = (e) => {
+    if (!gameStarted) return;
+    const row = (e.target as HTMLElement).closest('tr[data-switch-symbol]');
+    const sym = row?.getAttribute('data-switch-symbol');
+    if (sym) {
+      overviewModal.style.display = 'none';
+      symbolSelect.value = sym;
+      symbolSelect.onchange?.(new Event('change'));
+    }
+  };
+
   function handleStepEvents(events: SimulationStepEvent[]) {
     if (events.length === 0) return;
 
@@ -1373,8 +1918,6 @@ function boot() {
 
   let lastFrameTime = performance.now();
   let lastRenderTime = 0;
-  let speedSampleStart = performance.now();
-  let speedSampleSteps = 0;
   const RENDER_INTERVAL_MS = 100;
 
   function renderLoop(now: number) {
@@ -1392,30 +1935,13 @@ function boot() {
     );
 
     if (!isStepping && pendingSteps >= 1) {
-      const stepsBefore = stepCounter;
-      void runStepsWithinBudget().then(() => {
-        speedSampleSteps += stepCounter - stepsBefore;
-      });
-    }
-
-    if (now - speedSampleStart >= 500) {
-      const elapsedSec = (now - speedSampleStart) / 1000;
-      const actualSpeed = ((speedSampleSteps * STEP_SEC) / elapsedSec) * BASE_REAL_SPEED;
-      speedSampleStart = now;
-      speedSampleSteps = 0;
-
-      if (speed > DEFAULT_SPEED && actualSpeed < speed * 0.9) {
-        actualSpeedLabelEl.style.display = 'inline';
-        actualSpeedLabelEl.textContent = `（實際約 ${Math.max(1, Math.round(actualSpeed))}x）`;
-      } else {
-        actualSpeedLabelEl.style.display = 'none';
-      }
+      void runStepsWithinBudget();
     }
 
     if (now - lastRenderTime < RENDER_INTERVAL_MS) return;
     lastRenderTime = now;
 
-    if (flowModal.style.display === 'flex') {
+    if (flowModal.style.display === 'flex' && market.getGameClock().session === 'CLOSED') {
       renderFlowModalContent();
     }
     if (newsModal.style.display === 'flex') {
@@ -1427,6 +1953,9 @@ function boot() {
     if (tradesModal.style.display === 'flex') {
       renderTradesModal();
     }
+    if (overviewModal.style.display === 'flex') {
+      renderOverviewModal();
+    }
 
     const latestNews = market.getNewsFeed(1)[0];
     if (latestNews) {
@@ -1435,8 +1964,7 @@ function boot() {
       newsTickerBadgeEl.style.background = meta.bg;
       newsTickerBadgeEl.style.color = '#ffffff';
       newsTickerTextEl.textContent = latestNews.headline;
-      newsTickerEl.classList.toggle('breaking-bull', latestNews.sentimentScore > 0.25);
-      newsTickerEl.classList.toggle('breaking-bear', latestNews.sentimentScore < -0.25);
+      newsTickerEl.classList.remove('breaking-bull', 'breaking-bear');
     }
 
     const clock = market.getGameClock();
@@ -1543,13 +2071,11 @@ function boot() {
             const premColor = isUnderBand ? '#18c964' : isOverBand ? '#ff4d4f' : '#9aa5be';
             const premTag = isUnderBand ? '低於區間' : isOverBand ? '高於區間' : '區間內';
             const capText = `股本:${formatLotsCompact(f.totalCapitalLots)} / 流通:${formatLotsCompact(f.floatLots)} (${valuation.marketCapBillion.toLocaleString()}億)`;
-            const newsTag =
-              valuation.news.sentimentScore > 0.05
-                ? ` | <span style="color:#ff4d4f;">📰利多(+${valuation.news.sentimentScore.toFixed(2)})</span>`
-                : valuation.news.sentimentScore < -0.05
-                  ? ` | <span style="color:#18c964;">📰利空(${valuation.news.sentimentScore.toFixed(2)})</span>`
-                  : '';
-            return ` ｜ <span style="color:#a5b4fc;">[${sectorTag}·${capLabel}] ${baseMetric} (${metricLabel}) ｜ 動態區間:${valuation.fairValueLow.toFixed(0)}~${valuation.fairValueHigh.toFixed(0)} <span style="color:${premColor};">[${premTag}]</span> ｜ <span style="color:#94a3b8;">${capText}</span>${newsTag}</span>`;
+            const targetTag =
+              valuation.foreignTargetPrice > 0
+                ? ` ｜ <span style="color:#fbbf24;">外資目標:${valuation.foreignTargetPrice.toFixed(valuation.foreignTargetPrice >= 100 ? 0 : 1)}</span>`
+                : '';
+            return ` ｜ <span style="color:#a5b4fc;">[${sectorTag}·${capLabel}] ${baseMetric} (${metricLabel}) ｜ 動態區間:${valuation.fairValueLow.toFixed(0)}~${valuation.fairValueHigh.toFixed(0)} <span style="color:${premColor};">[${premTag}]</span>${targetTag} ｜ <span style="color:#94a3b8;">${capText}</span></span>`;
           })()
         : '';
 
@@ -1634,25 +2160,34 @@ function boot() {
         ? `板塊指數 ${activePrice.toFixed(2)} 點`
         : `大盤指數 ${activePrice.toFixed(2)} 點`;
 
-      const compStocks = isSectorIdx
-        ? market.getSectorComponents(currentSymbol)
-        : market.getRegisteredSymbols().filter((s) => !s.isFutures && !s.isEtf);
-      const half = Math.ceil(compStocks.length / 2);
-      const renderCompRow = (s: { symbol: string; name: string }) => {
-        const sob = market.getOrderBook(s.symbol);
-        const sref = market.getRefPrice(s.symbol);
-        const spct = sref > 0 ? ((sob.lastPrice - sref) / sref) * 100 : 0;
-        const cls = spct > 0.01 ? 'bid' : spct < -0.01 ? 'ask' : '';
-        const limitCls =
-          sob.lastPrice >= sob.limitUp ? 'comp-limit-up' : sob.lastPrice <= sob.limitDown ? 'comp-limit-down' : '';
-        const sign = spct > 0 ? '+' : '';
-        return `<div class="row ${cls} ${limitCls}"><span>${s.symbol} ${s.name}</span><span>${sob.lastPrice.toFixed(2)} (${sign}${spct.toFixed(2)}%)</span></div>`;
+      const compStocks = (
+        isSectorIdx
+          ? market.getSectorComponents(currentSymbol)
+          : market.getRegisteredSymbols().filter((s) => !s.isFutures && !s.isEtf)
+      )
+        .map((s) => {
+          const sob = market.getOrderBook(s.symbol);
+          const sref = market.getRefPrice(s.symbol);
+          const { activePrice: sActive, isLimitUp: sUp, isLimitDown: sDown } = resolveQuoteLamp(sob);
+          const spct = sref > 0 ? ((sActive - sref) / sref) * 100 : 0;
+          return { ...s, sob, sref, sActive, sUp, sDown, spct };
+        })
+        .sort((a, b) => b.spct - a.spct || a.symbol.localeCompare(b.symbol));
+
+      const topRows = compStocks.length > 5 ? compStocks.slice(0, 5) : compStocks.slice(0, Math.ceil(compStocks.length / 2));
+      const bottomRows = compStocks.length > 5 ? compStocks.slice(-5) : compStocks.slice(Math.ceil(compStocks.length / 2));
+      const renderCompRow = (item: (typeof compStocks)[number]) => {
+        const cls = item.spct > 0.01 ? 'bid' : item.spct < -0.01 ? 'ask' : '';
+        const limitCls = item.sUp ? 'comp-limit-up' : item.sDown ? 'comp-limit-down' : '';
+        const sign = item.spct > 0 ? '+' : '';
+        return `<div class="row ${cls} ${limitCls}"><span>${item.symbol} ${item.name}</span><span>${item.sActive.toFixed(2)} (${sign}${item.spct.toFixed(2)}%)</span></div>`;
       };
-      document.getElementById('asks')!.innerHTML = compStocks.slice(0, half).map(renderCompRow).join('');
-      document.getElementById('bids')!.innerHTML = compStocks.slice(half).map(renderCompRow).join('');
+      document.getElementById('asks')!.innerHTML = topRows.map(renderCompRow).join('');
+      document.getElementById('bids')!.innerHTML = bottomRows.map(renderCompRow).join('');
       document.getElementById('trade-tape')!.innerHTML = isSectorIdx
         ? '<div style="color:#8b98b8;font-size:12px;text-align:center;padding:16px;">板塊指數由該產業成分股市值加權即時計算<br/>（不可直接買賣，請切換至個股或指數期貨下單）</div>'
         : '<div style="color:#8b98b8;font-size:12px;text-align:center;padding:16px;">綜合指數由所有成分股市值加權即時計算<br/>（不可直接買賣，請切換至指數期貨 IDXF 操作大盤多空）</div>';
+
       document.getElementById('open-orders')!.textContent = '指數無委託單';
     } else {
       orderPanelEl.style.opacity = '1';
@@ -1670,13 +2205,39 @@ function boot() {
         lastPriceEl.textContent = `${badge}成交 ${ob.lastPrice.toFixed(2)} ｜ 價差 ${ob.spread}`;
       }
 
+      let displayAsks = ob.asks;
+      let displayBids = ob.bids;
+      if (ob.isSimulated && (ob.simulatedVolume ?? 0) > 0) {
+        const deepOb = market.getOrderBook(currentSymbol, 20);
+        const consumeSimVol = (levels: OrderBookSnapshot['bids'], simVol: number) => {
+          let rem = simVol;
+          const out: OrderBookSnapshot['bids'] = [];
+          for (const l of levels) {
+            if (rem <= 0) {
+              out.push(l);
+              continue;
+            }
+            if (l.visibleQuantity > rem) {
+              out.push({ ...l, visibleQuantity: l.visibleQuantity - rem });
+              rem = 0;
+            } else {
+              rem -= l.visibleQuantity;
+            }
+          }
+          return out.slice(0, 5);
+        };
+        const simVol = ob.simulatedVolume ?? 0;
+        displayAsks = consumeSimVol(deepOb.asks, simVol);
+        displayBids = consumeSimVol(deepOb.bids, simVol);
+      }
+
       const maxBookVol = Math.max(
-        ...ob.asks.map((l) => l.visibleQuantity),
-        ...ob.bids.map((l) => l.visibleQuantity),
+        ...displayAsks.map((l) => l.visibleQuantity),
+        ...displayBids.map((l) => l.visibleQuantity),
         1
       );
 
-      const asksHtml = [...ob.asks]
+      const asksHtml = [...displayAsks]
         .reverse()
         .map((l) => {
           const pctBar = Math.min(100, Math.round((l.visibleQuantity / maxBookVol) * 100));
@@ -1686,13 +2247,13 @@ function boot() {
           return `<div class="row ask clickable-book" data-price="${l.price}" title="點擊帶入賣價 ${l.price.toFixed(2)}">
             <div class="vol-bar" style="width:${pctBar}%;"></div>
             <span>${priceLabel}</span>
-            <span>${l.visibleQuantity}${bookUnit} (${l.orderCount}筆)</span>
+            <span>${l.visibleQuantity}${bookUnit}</span>
           </div>`;
         })
         .join('');
       document.getElementById('asks')!.innerHTML = asksHtml || '<div class="row">無賣單</div>';
 
-      const bidsHtml = ob.bids
+      const bidsHtml = displayBids
         .map((l) => {
           const pctBar = Math.min(100, Math.round((l.visibleQuantity / maxBookVol) * 100));
           const priceLabel = l.isMarket
@@ -1701,7 +2262,7 @@ function boot() {
           return `<div class="row bid clickable-book" data-price="${l.price}" title="點擊帶入買價 ${l.price.toFixed(2)}">
             <div class="vol-bar" style="width:${pctBar}%;"></div>
             <span>${priceLabel}</span>
-            <span>${l.visibleQuantity}${bookUnit} (${l.orderCount}筆)</span>
+            <span>${l.visibleQuantity}${bookUnit}</span>
           </div>`;
         })
         .join('');
@@ -1769,10 +2330,12 @@ function boot() {
       );
     } else {
       renderer.renderCandles(
-        market.getCandles(currentSymbol, 200, currentViewMode),
+        market.getCandles(currentSymbol, 360, currentViewMode),
         ob.lastPrice,
         chartHoverX,
-        volUnit
+        volUnit,
+        chartVisibleCount,
+        chartPanOffset
       );
     }
   }

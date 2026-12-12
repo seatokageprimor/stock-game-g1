@@ -16,10 +16,11 @@ export class SaveManager {
     'stock_game_g1_save_v5',
   ];
   static readonly CURRENT_VERSION = 8;
-  /** 舊存檔的 ETF 代號 → 現在代號（12-09 改名，讀檔時整份換掉，舊倉位不會掉）。 */
+  /** 舊存檔的 ETF 代號與已改組機構 ID → 現在代號（讀檔時整份換掉，舊倉位不會掉）。 */
   private static readonly LEGACY_SYMBOL_ALIASES: Record<string, string> = {
     '0050': 'TW50',
     '00631L': 'TW3L',
+    'passive_etf_giant': 'foreign_tech_fear_1',
   };
   private static memoryFallback: string | null = null;
 
@@ -107,7 +108,10 @@ export class SaveManager {
       ecoRaw: snap.ecoRaw ?? {},
       ecoState: snap.ecoState,
       dailyFlows: snap.dailyFlows ?? {},
+      dailyAccountFlows: snap.dailyAccountFlows ?? {},
       flowHistoryByDay: snap.flowHistoryByDay ?? {},
+      botBrokers: snap.botBrokers ?? {},
+      brokerFlowHistoryByDay: snap.brokerFlowHistoryByDay ?? {},
       newsFeed: Array.isArray(snap.newsFeed) ? snap.newsFeed : [],
       newsSchedule: snap.newsSchedule ?? {
         flashRolledDay: 0,
@@ -119,7 +123,7 @@ export class SaveManager {
         refPoints: 20_000,
         lastPoints: 20_000,
         aggregatorData: {
-          candles: { '1m': [], '5m': [], '1D': [], '1M': [] },
+          candles: { '1m': [], '5m': [], '1D': [], '1W': [], '1M': [] },
           intraday: [],
           dayTotalTurnover: 0,
           dayTotalVolume: 0,

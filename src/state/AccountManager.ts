@@ -26,7 +26,7 @@ interface InternalAccount {
   maxDrawdownPct: number;
   closedTrades: ClosedTradeRecord[];
   equityHistory: DailyEquityPoint[];
-  /** 不淮現金變負數（主力大戶用）：買單只能花手上現金。 */
+  /** 不准現金變負數（主力大戶用）：買單只能花手上現金。 */
   allowNegativeCash?: boolean;
 }
 
@@ -40,6 +40,8 @@ export class AccountManager {
   private accounts = new Map<string, InternalAccount>();
   private marketPrices = new Map<string, PriceBounds>();
   private configs = new Map<string, LiquidityConfig>();
+  /** O(1) 快取全市場各標的現貨放空總張數 */
+  private shortUsedBySymbol = new Map<string, number>();
   private closedSeq = 0;
 
   private readonly defaultConfig: LiquidityConfig = {
@@ -60,6 +62,42 @@ export class AccountManager {
     return cfg.fixedInitialMarginRate ?? 1 / acc.leverage;
   }
 
+  /**
+   * 依單一帳戶在某標的上的前後持倉變化，O(1) 同步更新全市場空單總量快取
+   */
+  private syncShortCacheDelta(symbol: string, prevQty: number, nextQty: number): void {
+    const cfg = this.getSymbolConfig(symbol);
+    if (cfg.isFutures) return;
+    const prevShort = prevQty < 0 ? Math.abs(prevQty) : 0;
+    const nextShort = nextQty < 0 ? Math.abs(nextQty) : 0;
+    const delta = nextShort - prevShort;
+    if (delta === 0) return;
+
+    const updated = Math.max(0, (this.shortUsedBySymbol.get(symbol) ?? 0) + delta);
+    if (updated === 0) {
+      this.shortUsedBySymbol.delete(symbol);
+    } else {
+      this.shortUsedBySymbol.set(symbol, updated);
+    }
+  }
+
+  /**
+   * 讀檔或重建帳戶時，重新校準全市場空單快取
+   */
+  private rebuildShortCache(): void {
+    this.shortUsedBySymbol.clear();
+    for (const acc of this.accounts.values()) {
+      for (const [symbol, pos] of Object.entries(acc.positions)) {
+        if (pos.quantity < 0) {
+          const cfg = this.getSymbolConfig(symbol);
+          if (cfg.isFutures) continue;
+          const prev = this.shortUsedBySymbol.get(symbol) ?? 0;
+          this.shortUsedBySymbol.set(symbol, prev + Math.abs(pos.quantity));
+        }
+      }
+    }
+  }
+
   createAccount(
     accountId: string,
     tier: TraderTier,
@@ -68,6 +106,13 @@ export class AccountManager {
     creditLimit = 0,
     allowNegativeCash = true
   ): AccountState {
+    const oldAcc = this.accounts.get(accountId);
+    if (oldAcc) {
+      for (const [sym, pos] of Object.entries(oldAcc.positions)) {
+        this.syncShortCacheDelta(sym, pos.quantity, 0);
+      }
+    }
+
     this.accounts.set(accountId, {
       accountId,
       tier,
@@ -102,6 +147,7 @@ export class AccountManager {
 
     acc.cash -= totalCost;
     const existing = acc.positions[symbol];
+    const prevQty = existing?.quantity ?? 0;
     if (existing && existing.quantity > 0) {
       const combinedQty = existing.quantity + quantity;
       existing.averageEntryPrice =
@@ -113,10 +159,17 @@ export class AccountManager {
         averageEntryPrice: entryPrice,
       };
     }
+    this.syncShortCacheDelta(symbol, prevQty, acc.positions[symbol].quantity);
     return true;
   }
 
-  grantInitialPosition(accountId: string, symbol: string, quantity: number, entryPrice: number): boolean {
+  grantInitialPosition(
+    accountId: string,
+    symbol: string,
+    quantity: number,
+    entryPrice: number,
+    deductCash = false
+  ): boolean {
     const acc = this.accounts.get(accountId);
     if (!acc || !Number.isInteger(quantity) || quantity <= 0 || entryPrice <= 0) return false;
 
@@ -126,8 +179,10 @@ export class AccountManager {
     const mult = this.getMultiplier(cfg);
     const grantedValue = Math.round(entryPrice * quantity * mult);
     if (grantedValue <= 0) return false;
+    if (deductCash && acc.cash < grantedValue) return false;
 
     const existing = acc.positions[symbol];
+    const prevQty = existing?.quantity ?? 0;
     if (existing && existing.quantity > 0) {
       const combinedQty = existing.quantity + quantity;
       existing.averageEntryPrice =
@@ -139,18 +194,31 @@ export class AccountManager {
         averageEntryPrice: entryPrice,
       };
     }
+    this.syncShortCacheDelta(symbol, prevQty, acc.positions[symbol].quantity);
 
-    acc.initialCash += grantedValue;
-    acc.peakEquity += grantedValue;
-    if (acc.equityHistory.length > 0 && acc.equityHistory[0].day === 0) {
-      acc.equityHistory[0].equity = Math.round(acc.initialCash);
+    if (deductCash) {
+      acc.cash -= grantedValue;
+    } else {
+      acc.initialCash += grantedValue;
+      acc.peakEquity += grantedValue;
+      if (acc.equityHistory.length > 0 && acc.equityHistory[0].day === 0) {
+        acc.equityHistory[0].equity = Math.round(acc.initialCash);
+      }
     }
     return true;
   }
 
   /**
-   * 查詢自營商（lenderAccountId）對指定現貨標的的剩餘可用借券張數
-   * = 自營商現貨多單庫存 - 全市場其他帳戶已借出放空的總張數
+   * O(1) 統計全市場目前所有帳戶在指定標的上的現貨放空總張數
+   */
+  getTotalShortUsedLots(symbol: string): number {
+    const cfg = this.getSymbolConfig(symbol);
+    if (cfg.isFutures) return 0;
+    return this.shortUsedBySymbol.get(symbol) ?? 0;
+  }
+
+  /**
+   * 查詢自營商（lenderAccountId）對指定現貨標的的剩餘可用借券張數（O(1) 快取版）
    */
   getAvailableBorrowLots(symbol: string, lenderAccountId = 'prop_dealer_1'): number {
     const cfg = this.getSymbolConfig(symbol);
@@ -159,17 +227,12 @@ export class AccountManager {
     const lenderAcc = this.accounts.get(lenderAccountId);
     if (!lenderAcc) return Number.MAX_SAFE_INTEGER;
 
-    const lenderLongLots = Math.max(0, lenderAcc.positions[symbol]?.quantity ?? 0);
-    let totalShortLots = 0;
-    for (const acc of this.accounts.values()) {
-      if (acc.accountId === lenderAccountId) continue;
-      const qty = acc.positions[symbol]?.quantity ?? 0;
-      if (qty < 0) {
-        totalShortLots += Math.abs(qty);
-      }
-    }
+    const lenderPosQty = lenderAcc.positions[symbol]?.quantity ?? 0;
+    const lenderLongLots = Math.max(0, lenderPosQty);
+    const lenderShortLots = lenderPosQty < 0 ? Math.abs(lenderPosQty) : 0;
+    const otherShortLots = Math.max(0, this.getTotalShortUsedLots(symbol) - lenderShortLots);
 
-    return Math.max(0, lenderLongLots - totalShortLots);
+    return Math.max(0, lenderLongLots - otherShortLots);
   }
 
   /**
@@ -265,6 +328,29 @@ export class AccountManager {
     return false;
   }
 
+  emergencyTopUpByEquity(accountId: string, minEquityThreshold: number, targetEquity: number): boolean {
+    const acc = this.accounts.get(accountId);
+    if (!acc) return false;
+    const state = this.getAccountState(accountId);
+    if (state.equity < minEquityThreshold) {
+      const deficit = Math.max(0, targetEquity - state.equity);
+      if (deficit > 0) {
+        acc.cash += deficit;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  adjustCashFlow(accountId: string, deltaCash: number, minCashFloor = -Infinity): number {
+    const acc = this.accounts.get(accountId);
+    if (!acc || !Number.isFinite(deltaCash) || deltaCash === 0) return 0;
+    const nextCash = Math.max(minCashFloor, acc.cash + deltaCash);
+    const applied = nextCash - acc.cash;
+    acc.cash = nextCash;
+    return applied;
+  }
+
   setMarketPrice(symbol: string, price: number, limitUp?: number, limitDown?: number): void {
     if (Number.isFinite(price) && price > 0) {
       const prev = this.marketPrices.get(symbol);
@@ -283,6 +369,9 @@ export class AccountManager {
   updateSymbolConfig(symbol: string, partial: Partial<LiquidityConfig>): void {
     const current = this.getSymbolConfig(symbol);
     this.configs.set(symbol, { ...current, ...partial });
+    if (partial.isFutures !== undefined) {
+      this.rebuildShortCache();
+    }
   }
 
   setLeverage(accountId: string, leverage: number, symbol?: string): AccountState {
@@ -491,6 +580,7 @@ export class AccountManager {
       });
 
       delete acc.positions[symbol];
+      this.syncShortCacheDelta(symbol, qty, 0);
       settledAccountIds.push(acc.accountId);
       settlementsByAccount[acc.accountId] = { quantity: qty, netPnl };
       this.recordDrawdownSnapshot(acc.accountId);
@@ -604,8 +694,6 @@ export class AccountManager {
     const isPureCloseBuy = side === 'BUY' && currentQty + pendingBuyQty + quantity <= 0;
     const isPureCloseSell = side === 'SELL' && currentQty - pendingSellQty - quantity >= 0;
 
-    // 主力大戶（allowNegativeCash=false）買單只能用手上現金，含尚未成交的買單，
-    // 現金不夠就只淮先賣股，不淮融資買到負數。
     if (side === 'BUY' && !isPureCloseBuy && acc.allowNegativeCash === false) {
       let pendingBuyNotionalTotal = 0;
       for (const p of bySymbolPending.values()) pendingBuyNotionalTotal += p.buyNotional;
@@ -850,6 +938,7 @@ export class AccountManager {
         ? cloned.equityHistory
         : [{ day: 0, equity: Math.round(cloned.initialCash), realizedPnl: 0, dailyPnl: 0 }];
     this.accounts.set(cloned.accountId, cloned);
+    this.rebuildShortCache();
   }
 
   private pushClosedRecord(acc: InternalAccount, rec: Omit<ClosedTradeRecord, 'id' | 'cumulativeRealizedPnl'>): void {
@@ -894,6 +983,7 @@ export class AccountManager {
     }
 
     const current = acc.positions[symbol] ?? { quantity: 0, averageEntryPrice: 0 };
+    const prevQty = current.quantity;
 
     if (current.quantity >= 0) {
       const totalCost = current.averageEntryPrice * current.quantity + price * qty;
@@ -930,11 +1020,13 @@ export class AccountManager {
       }
     }
 
-    if (current.quantity === 0) {
+    const nextQty = current.quantity;
+    if (nextQty === 0) {
       delete acc.positions[symbol];
     } else {
       acc.positions[symbol] = current;
     }
+    this.syncShortCacheDelta(symbol, prevQty, nextQty);
   }
 
   private settleSell(
@@ -965,6 +1057,7 @@ export class AccountManager {
     }
 
     const current = acc.positions[symbol] ?? { quantity: 0, averageEntryPrice: 0 };
+    const prevQty = current.quantity;
 
     if (current.quantity <= 0) {
       const shortQty = Math.abs(current.quantity);
@@ -1001,10 +1094,12 @@ export class AccountManager {
       }
     }
 
-    if (current.quantity === 0) {
+    const nextQty = current.quantity;
+    if (nextQty === 0) {
       delete acc.positions[symbol];
     } else {
       acc.positions[symbol] = current;
     }
+    this.syncShortCacheDelta(symbol, prevQty, nextQty);
   }
 }

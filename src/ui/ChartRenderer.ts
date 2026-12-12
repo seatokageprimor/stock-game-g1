@@ -3,6 +3,10 @@ import type { Candle, IntradayPoint } from '../types/market';
 export class ChartRenderer {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
+  private cachedMaKey = '';
+  private cachedMa5: (number | null)[] = [];
+  private cachedMa20: (number | null)[] = [];
+  private cachedMa60: (number | null)[] = [];
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -332,14 +336,37 @@ export class ChartRenderer {
     ctx.textBaseline = 'alphabetic';
   }
 
+  private getCachedMAs(candles: Candle[]): {
+    ma5: (number | null)[];
+    ma20: (number | null)[];
+    ma60: (number | null)[];
+  } {
+    const first = candles[0];
+    const last = candles[candles.length - 1];
+    const key = `${candles.length}_${first?.timestamp ?? 0}_${last?.timestamp ?? 0}_${last?.close ?? 0}`;
+    if (key !== this.cachedMaKey) {
+      this.cachedMaKey = key;
+      this.cachedMa5 = this.calcSMA(candles, 5);
+      this.cachedMa20 = this.calcSMA(candles, 20);
+      this.cachedMa60 = this.calcSMA(candles, 60);
+    }
+    return {
+      ma5: this.cachedMa5,
+      ma20: this.cachedMa20,
+      ma60: this.cachedMa60,
+    };
+  }
+
   /**
-   * 繪製多週期 K 線圖（支援 MA5 / MA20 / MA60 移動平均線、量能柱狀圖與十字準星查價）
+   * 繪製多週期 K 線圖（支援 MA5 / MA20 / MA60 移動平均線、量能柱狀圖、滾輪縮放與拖曳平移、十字準星查價）
    */
   renderCandles(
     candles: Candle[],
     lastPrice: number,
     hoverX: number | null = null,
-    volUnit = '張'
+    volUnit = '張',
+    visibleCount = 100,
+    panOffset = 0
   ): void {
     const { width, height } = this.canvas;
     const ctx = this.ctx;
@@ -354,16 +381,17 @@ export class ChartRenderer {
       return;
     }
 
-    const fullMa5 = this.calcSMA(candles, 5);
-    const fullMa20 = this.calcSMA(candles, 20);
-    const fullMa60 = this.calcSMA(candles, 60);
+    const { ma5: fullMa5, ma20: fullMa20, ma60: fullMa60 } = this.getCachedMAs(candles);
 
-    const visibleCount = 100;
-    const startIdx = Math.max(0, candles.length - visibleCount);
-    const visible = candles.slice(startIdx);
-    const ma5 = fullMa5.slice(startIdx);
-    const ma20 = fullMa20.slice(startIdx);
-    const ma60 = fullMa60.slice(startIdx);
+    const clampedVisible = Math.max(10, Math.min(240, Math.round(visibleCount)));
+    const maxPan = Math.max(0, candles.length - clampedVisible);
+    const clampedPan = Math.max(0, Math.min(maxPan, Math.round(panOffset)));
+    const endIdx = candles.length - clampedPan;
+    const startIdx = Math.max(0, endIdx - clampedVisible);
+    const visible = candles.slice(startIdx, endIdx);
+    const ma5 = fullMa5.slice(startIdx, endIdx);
+    const ma20 = fullMa20.slice(startIdx, endIdx);
+    const ma60 = fullMa60.slice(startIdx, endIdx);
 
     const chartHeight = height * 0.70;
     const volTop = height * 0.74;
@@ -389,8 +417,8 @@ export class ChartRenderer {
     const maxVol = Math.max(...visible.map((c) => c.volume), 0.01);
 
     const priceToY = (p: number) => 28 + ((maxPrice - p) / priceSpan) * (chartHeight - 36);
-    const barSlot = plotWidth / Math.max(visible.length, 30);
-    const barWidth = Math.max(3, barSlot * 0.65);
+    const barSlot = plotWidth / Math.max(visible.length, 10);
+    const barWidth = Math.max(3, Math.min(36, barSlot * 0.65));
 
     ctx.strokeStyle = '#22262c';
     ctx.fillStyle = '#8a939e';

@@ -1,7 +1,16 @@
 import type { SectorId } from '../types/market';
 
+export type MacroRateType =
+  | 'HIKE_1'
+  | 'HIKE_2'
+  | 'HIKE_3'
+  | 'HOLD'
+  | 'CUT_1'
+  | 'CUT_2'
+  | 'CUT_3';
+
 export interface MacroNewsTemplate {
-  type: 'HIKE' | 'CUT' | 'HOLD';
+  type: MacroRateType;
   headline: string;
   financeImpactPct: number;
   techImpactPct: number;
@@ -25,20 +34,28 @@ export interface StockFlashNewsTemplate {
 
 export const MACRO_RATE_TEMPLATES: MacroNewsTemplate[] = [
   {
-    type: 'HIKE',
-    headline: '【央行決議】通膨黏性仍在！央行意外宣布升息半碼，金融利差擴大、高估值科技股承壓',
-    financeImpactPct: 0.06,
+    type: 'HIKE_1',
+    headline: '【央行決議】通膨黏性仍在！央行宣布升息 1 碼，金融利差擴大、高估值科技股承壓',
+    financeImpactPct: 0.05,
     techImpactPct: -0.045,
     shippingImpactPct: -0.02,
     sentiment: -0.35,
   },
   {
-    type: 'CUT',
-    headline: '【央行決議】資金活水來了！央行宣布降息一碼刺激景氣，半導體與 AI 成長股估值全面調升',
-    financeImpactPct: -0.025,
-    techImpactPct: 0.065,
-    shippingImpactPct: 0.03,
-    sentiment: 0.55,
+    type: 'HIKE_2',
+    headline: '【央行決議】抗通膨重拳出擊！央行宣布升息 2 碼，金融股受惠利差、電子成長股明顯修正',
+    financeImpactPct: 0.09,
+    techImpactPct: -0.085,
+    shippingImpactPct: -0.04,
+    sentiment: -0.60,
+  },
+  {
+    type: 'HIKE_3',
+    headline: '【央行決議】鷹派震撼彈！央行緊急升息 3 碼急煞車，資金緊縮衝擊全市場高估值族群',
+    financeImpactPct: 0.13,
+    techImpactPct: -0.125,
+    shippingImpactPct: -0.06,
+    sentiment: -0.82,
   },
   {
     type: 'HOLD',
@@ -47,6 +64,30 @@ export const MACRO_RATE_TEMPLATES: MacroNewsTemplate[] = [
     techImpactPct: 0.005,
     shippingImpactPct: 0,
     sentiment: 0.05,
+  },
+  {
+    type: 'CUT_1',
+    headline: '【央行決議】資金活水來了！央行宣布降息 1 碼刺激景氣，半導體與 AI 成長股估值調升',
+    financeImpactPct: -0.02,
+    techImpactPct: 0.06,
+    shippingImpactPct: 0.03,
+    sentiment: 0.50,
+  },
+  {
+    type: 'CUT_2',
+    headline: '【央行決議】寬鬆加速！央行宣布降息 2 碼釋出流動性，科技與傳產風險偏好全面回溫',
+    financeImpactPct: -0.04,
+    techImpactPct: 0.105,
+    shippingImpactPct: 0.055,
+    sentiment: 0.75,
+  },
+  {
+    type: 'CUT_3',
+    headline: '【央行決議】大水漫灌救市！央行罕見一口氣降息 3 碼，成長股估值大幅重評上修',
+    financeImpactPct: -0.06,
+    techImpactPct: 0.145,
+    shippingImpactPct: 0.08,
+    sentiment: 0.92,
   },
 ];
 

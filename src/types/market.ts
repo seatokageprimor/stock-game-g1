@@ -1,8 +1,8 @@
 export type OrderSide = 'BUY' | 'SELL';
 export type OrderType = 'MARKET' | 'LIMIT' | 'STOP' | 'ICEBERG';
 export type TraderTier = 'RETAIL' | 'INSTITUTIONAL' | 'MARKET_MAKER';
-export type ChartViewMode = 'INTRADAY' | '1m' | '5m' | '1D' | '1M';
-export type CandleTimeframe = '1m' | '5m' | '1D' | '1M';
+export type ChartViewMode = 'INTRADAY' | '1m' | '5m' | '1D' | '1W' | '1M';
+export type CandleTimeframe = '1m' | '5m' | '1D' | '1W' | '1M';
 export type MarketSession = 'PRE_OPEN' | 'TRADING' | 'PRE_CLOSE' | 'CLOSED';
 
 export type ParticipantGroup =
@@ -79,10 +79,19 @@ export interface StockValuationSummary {
   effectiveFairValue: number;
   fairValueLow: number;
   fairValueHigh: number;
+  foreignTargetPrice: number;
   currentMultiple: number;
   premiumPct: number;
   marketCapBillion: number;
   floatRatioPct: number;
+}
+
+export interface PriceVolumeLevel {
+  price: number;
+  totalQty: number;
+  buyQty: number;
+  sellQty: number;
+  neutralQty: number;
 }
 
 export interface DailyFlowStat {

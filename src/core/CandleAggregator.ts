@@ -5,6 +5,7 @@ export class CandleAggregator {
     '1m': [],
     '5m': [],
     '1D': [],
+    '1W': [],
     '1M': [],
   };
 
@@ -14,6 +15,7 @@ export class CandleAggregator {
   private dayTotalVolume = 0;
 
   static readonly TRADING_MINUTES_PER_DAY = 240; // 09:00 ~ 13:00
+  static readonly DAYS_PER_WEEK = 5;
   static readonly DAYS_PER_MONTH = 20;
 
   /**
@@ -32,6 +34,7 @@ export class CandleAggregator {
       '1m': totalMarketMin,
       '5m': Math.floor(totalMarketMin / 5),
       '1D': safeDay,
+      '1W': Math.floor(safeDay / CandleAggregator.DAYS_PER_WEEK),
       '1M': Math.floor(safeDay / CandleAggregator.DAYS_PER_MONTH),
     };
 
@@ -95,11 +98,33 @@ export class CandleAggregator {
   }): void {
     if (!saved) return;
     if (saved.candles) {
-      (['1m', '5m', '1D', '1M'] as CandleTimeframe[]).forEach((tf) => {
+      (['1m', '5m', '1D', '1W', '1M'] as CandleTimeframe[]).forEach((tf) => {
         if (Array.isArray(saved.candles![tf])) {
           this.series[tf] = [...saved.candles![tf]!];
         }
       });
+      if (!Array.isArray(saved.candles['1W']) && this.series['1D'].length > 0) {
+        this.series['1W'] = [];
+        for (const d of this.series['1D']) {
+          const wk = Math.floor(d.timestamp / CandleAggregator.DAYS_PER_WEEK);
+          const last = this.series['1W'][this.series['1W'].length - 1];
+          if (!last || last.timestamp !== wk) {
+            this.series['1W'].push({
+              timestamp: wk,
+              open: d.open,
+              high: d.high,
+              low: d.low,
+              close: d.close,
+              volume: d.volume,
+            });
+          } else {
+            last.high = Math.max(last.high, d.high);
+            last.low = Math.min(last.low, d.low);
+            last.close = d.close;
+            last.volume += d.volume;
+          }
+        }
+      }
     }
     if (Array.isArray(saved.intraday)) {
       this.intradayPoints = [...saved.intraday];

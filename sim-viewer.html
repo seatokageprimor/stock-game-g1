@@ -1,0 +1,905 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>台股模擬器 Seed 回測追蹤器</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --panel: #121928;
+      --panel-2: #172033;
+      --border: #253149;
+      --text: #e2e8f0;
+      --muted: #8b9bb4;
+      --up: #ff4d4f;
+      --down: #18c964;
+      --accent: #38bdf8;
+      --gold: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", "Microsoft JhengHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 18px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+    }
+    .brand span.badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .loader-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn, label.btn {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 13px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn:hover, label.btn:hover { border-color: var(--accent); color: #fff; }
+    .btn.primary {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: rgba(56, 189, 248, 0.5);
+      color: #e0f2fe;
+    }
+    .btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #08101c;
+      font-weight: 700;
+    }
+    input[type="file"] { display: none; }
+    input[type="text"], input[type="number"] {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+      width: 90px;
+    }
+
+    .drop-banner {
+      margin: 14px 18px 0;
+      padding: 16px;
+      border: 1.5px dashed var(--border);
+      border-radius: 10px;
+      background: rgba(18, 25, 40, 0.7);
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .drop-banner.dragover {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.08);
+      color: var(--text);
+    }
+    .drop-banner.hidden { display: none; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px;
+      padding: 12px 18px 0;
+    }
+    .kpi-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .kpi-label { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+    .kpi-val { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+    .workspace {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 270px 1fr;
+      gap: 12px;
+      padding: 12px 18px 18px;
+      min-height: 0;
+    }
+    @media (max-width: 960px) {
+      .workspace { grid-template-columns: 1fr; }
+    }
+
+    .sidebar {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      max-height: 780px;
+      overflow: hidden;
+    }
+    .sidebar-head {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+      font-weight: 700;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .symbol-list {
+      overflow-y: auto;
+      flex: 1;
+    }
+    .sym-item {
+      padding: 9px 12px;
+      border-bottom: 1px solid rgba(37, 49, 73, 0.5);
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .sym-item:hover { background: rgba(56, 189, 248, 0.08); }
+    .sym-item.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-left: 3px solid var(--accent);
+    }
+    .sym-name { font-weight: 600; color: var(--text); }
+    .sym-code { font-size: 11px; color: var(--muted); }
+    .sym-right { text-align: right; font-variant-numeric: tabular-nums; }
+    .tag-row { display: flex; gap: 4px; justify-content: flex-end; margin-top: 2px; }
+    .mini-tag {
+      font-size: 10px;
+      padding: 1px 4px;
+      border-radius: 3px;
+    }
+    .mini-up { background: rgba(255, 77, 79, 0.18); color: #ff8082; }
+    .mini-down { background: rgba(24, 201, 100, 0.18); color: #5ce196; }
+
+    .main-col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+    .chart-card, .table-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .chart-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+    .chart-title {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .chart-title h2 { margin: 0; font-size: 17px; }
+    .ohlc-bar {
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 8px;
+      font-variant-numeric: tabular-nums;
+      min-height: 18px;
+    }
+    .ma-legend {
+      display: flex;
+      gap: 12px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    canvas#klineCanvas {
+      width: 100%;
+      height: 410px;
+      display: block;
+      background: #0d1320;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: crosshair;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .table-wrap {
+      max-height: 320px;
+      overflow: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    th, td {
+      padding: 6px 8px;
+      border-bottom: 1px solid rgba(37, 49, 73, 0.55);
+      text-align: right;
+      white-space: nowrap;
+    }
+    th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+    th {
+      position: sticky;
+      top: 0;
+      background: var(--panel-2);
+      color: var(--muted);
+      font-weight: 600;
+      z-index: 1;
+    }
+    tr:hover td { background: rgba(255, 255, 255, 0.03); }
+    .up { color: var(--up); }
+    .down { color: var(--down); }
+    .muted { color: var(--muted); }
+    .gold { color: var(--gold); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>台股模擬器 Seed 追蹤器</span>
+      <span class="badge" id="metaBadge">尚未載入資料</span>
+    </div>
+    <div class="loader-controls">
+      <label class="btn primary" for="fileInput">📂 選擇 seed JSON 檔</label>
+      <input id="fileInput" type="file" accept=".json,application/json" />
+      <span class="muted" style="font-size:12px;">或快速讀取 sim-output/seed-</span>
+      <input id="seedQuickInput" type="number" value="1" min="1" />
+      <button class="btn" id="quickLoadBtn">讀取</button>
+    </div>
+  </header>
+
+  <div id="dropBanner" class="drop-banner">
+    把 <code>sim-output/seed-1.json</code> 直接拖曳到這裡，或點右上角「選擇 seed JSON 檔」即可載入查看 100 天 K 線與 AI 損益！<br />
+    <span style="font-size:11px;color:#64748b;">產檔指令：<code>.\node_modules\.bin\tsx.cmd scripts/simulate.ts --seed=1 --days=100</code></span>
+  </div>
+
+  <section class="kpi-grid" id="kpiGrid"></section>
+
+  <main class="workspace">
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <span>標的列表</span>
+        <span class="muted" id="symbolCount">0 檔</span>
+      </div>
+      <div class="symbol-list" id="symbolList"></div>
+    </aside>
+
+    <section class="main-col">
+      <div class="chart-card">
+        <div class="chart-toolbar">
+          <div class="chart-title">
+            <h2 id="chartSymbolTitle">請先載入 Seed JSON</h2>
+            <span class="muted" id="chartSymbolStats"></span>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <div class="ma-legend">
+              <span style="color:#fbbf24;">● MA5</span>
+              <span style="color:#c084fc;">● MA20</span>
+              <span style="color:#38bdf8;">● MA60</span>
+            </div>
+            <button class="btn active" data-range="all">全部</button>
+            <button class="btn" data-range="60">近 60 日</button>
+            <button class="btn" data-range="30">近 30 日</button>
+          </div>
+        </div>
+        <div class="ohlc-bar" id="ohlcBar">移動滑鼠到 K 線上可查看當日明細</div>
+        <canvas id="klineCanvas"></canvas>
+      </div>
+
+      <div class="table-card">
+        <div class="tabs">
+          <button class="btn active" data-tab="daily">📅 個股每日明細</button>
+          <button class="btn" data-tab="bots">🤖 AI 角色損益排行</button>
+          <button class="btn" data-tab="summary">📊 全市場個股統計</button>
+        </div>
+        <div class="table-wrap" id="tableWrap"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let simData = null;
+    let activeSymbol = null;
+    let activeRange = 'all';
+    let activeTab = 'daily';
+    let hoverIdx = -1;
+
+    const elFile = document.getElementById('fileInput');
+    const elDrop = document.getElementById('dropBanner');
+    const elQuickSeed = document.getElementById('seedQuickInput');
+    const elQuickBtn = document.getElementById('quickLoadBtn');
+    const elMetaBadge = document.getElementById('metaBadge');
+    const elKpiGrid = document.getElementById('kpiGrid');
+    const elSymbolList = document.getElementById('symbolList');
+    const elSymbolCount = document.getElementById('symbolCount');
+    const elChartTitle = document.getElementById('chartSymbolTitle');
+    const elChartStats = document.getElementById('chartSymbolStats');
+    const elOhlcBar = document.getElementById('ohlcBar');
+    const elCanvas = document.getElementById('klineCanvas');
+    const elTableWrap = document.getElementById('tableWrap');
+    const ctx = elCanvas.getContext('2d');
+
+    function fmtNum(v, digits = 2) {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return '-';
+      return v.toLocaleString('zh-TW', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    }
+    function fmtPrice(v) {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return '-';
+      if (v >= 500) return v.toFixed(0);
+      if (v >= 100) return v.toFixed(1);
+      return v.toFixed(2);
+    }
+    function pctClass(v) {
+      return v > 0 ? 'up' : v < 0 ? 'down' : 'muted';
+    }
+    function signedPct(v, digits = 2) {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return '-';
+      return `${v > 0 ? '+' : ''}${v.toFixed(digits)}%`;
+    }
+
+    function loadJsonPayload(payload, label = '') {
+      if (!payload || !payload.dailyRecords) {
+        alert('這份 JSON 看起來不是 scripts/simulate.ts 產出的 seed 檔喔！');
+        return;
+      }
+      simData = payload;
+      elDrop.classList.add('hidden');
+      const m = payload.meta || {};
+      elMetaBadge.textContent = `Seed ${m.seed ?? '?'} ｜ ${m.days ?? '?'} 日 ｜ 耗時 ${m.elapsedMs ?? '?'} ms${label ? ' ｜ ' + label : ''}`;
+
+      const syms = (payload.symbolSummaries || []).map(s => s.symbol);
+      const fallbackSyms = Object.keys(payload.dailyRecords || {});
+      const list = syms.length ? syms : fallbackSyms;
+      activeSymbol = list.includes('1001') ? '1001' : list[0] || null;
+      hoverIdx = -1;
+
+      renderKpis();
+      renderSymbolList();
+      renderChart();
+      renderTable();
+    }
+
+    elFile.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        loadJsonPayload(JSON.parse(text), file.name);
+      } catch (err) {
+        alert('讀取 JSON 失敗：' + err.message);
+      }
+    });
+
+    elQuickBtn.addEventListener('click', async () => {
+      const s = Number(elQuickSeed.value) || 1;
+      const url = `./sim-output/seed-${s}.json`;
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}（若是直接雙擊 html 開啟，請改用拖曳或選擇檔案）`);
+        loadJsonPayload(await res.json(), `seed-${s}.json`);
+      } catch (err) {
+        alert(`無法自動讀取 ${url}\n${err.message}`);
+      }
+    });
+
+    ['dragenter', 'dragover'].forEach(evt => {
+      document.body.addEventListener(evt, (e) => {
+        e.preventDefault();
+        elDrop.classList.remove('hidden');
+        elDrop.classList.add('dragover');
+      });
+    });
+    ['dragleave', 'drop'].forEach(evt => {
+      document.body.addEventListener(evt, (e) => {
+        e.preventDefault();
+        elDrop.classList.remove('dragover');
+        if (simData) elDrop.classList.add('hidden');
+      });
+    });
+    document.body.addEventListener('drop', async (e) => {
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      try {
+        loadJsonPayload(JSON.parse(await file.text()), file.name);
+      } catch (err) {
+        alert('解析拖曳檔案失敗：' + err.message);
+      }
+    });
+
+    document.querySelectorAll('[data-range]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-range]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        activeRange = btn.dataset.range;
+        hoverIdx = -1;
+        renderChart();
+      });
+    });
+
+    document.querySelectorAll('[data-tab]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-tab]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        activeTab = btn.dataset.tab;
+        renderTable();
+      });
+    });
+
+    function renderKpis() {
+      if (!simData) return;
+      const ms = simData.marketSummary || {};
+      const cal = simData.calibration || {};
+      const ret = Number(ms.indexReturnPct ?? 0);
+      const cards = [
+        {
+          label: '綜合指數報酬',
+          val: `<span class="${pctClass(ret)}">${signedPct(ret)}</span>`,
+          sub: `${fmtNum(ms.startIndexPoints, 0)} → ${fmtNum(ms.endIndexPoints, 0)} 點`
+        },
+        {
+          label: '指數最大回撤 (MDD)',
+          val: `<span class="down">-${fmtNum(cal.indexMaxDrawdownPct, 2)}%</span>`,
+          sub: `高估 >10% 天數比：${fmtNum(cal.aboveBand10PctDaysRatio, 1)}%`
+        },
+        {
+          label: '日報酬均值 / 標準差',
+          val: `${signedPct(cal.dailyReturnMeanPct, 3)}`,
+          sub: `日 Std ${fmtNum(cal.dailyReturnStdPct, 3)}% ｜ 20日 Std ${fmtNum(cal.rolling20dReturnStdPct, 2)}%`
+        },
+        {
+          label: '恐慌指數（均 / 低 / 高）',
+          val: `<span class="gold">${fmtNum(ms.fearIndexAvg, 1)}</span>`,
+          sub: `範圍 ${fmtNum(ms.fearIndexMin, 1)} ～ ${fmtNum(ms.fearIndexMax, 1)}`
+        },
+        {
+          label: '六大權值兩兩相關',
+          val: `${fmtNum(cal.pairwiseCorrAvg, 3)}`,
+          sub: `範圍 ${fmtNum(cal.pairwiseCorrMin, 3)} ～ ${fmtNum(cal.pairwiseCorrMax, 3)}`
+        }
+      ];
+      elKpiGrid.innerHTML = cards.map(c => `
+        <div class="kpi-card">
+          <div class="kpi-label">${c.label}</div>
+          <div class="kpi-val">${c.val}</div>
+          <div class="kpi-sub">${c.sub}</div>
+        </div>
+      `).join('');
+    }
+
+    function renderSymbolList() {
+      if (!simData) return;
+      const summaries = simData.symbolSummaries || [];
+      elSymbolCount.textContent = `${summaries.length} 檔`;
+      elSymbolList.innerHTML = summaries.map(s => {
+        const rows = simData.dailyRecords[s.symbol] || [];
+        const firstOpen = rows[0]?.open || 0;
+        const lastClose = rows[rows.length - 1]?.close || s.finalPrice || 0;
+        const periodRet = firstOpen > 0 ? ((lastClose - firstOpen) / firstOpen) * 100 : 0;
+        return `
+          <div class="sym-item ${s.symbol === activeSymbol ? 'active' : ''}" data-sym="${s.symbol}">
+            <div>
+              <div class="sym-name">${s.symbol} ${s.name}</div>
+              <div class="sym-code">均振 ${s.avgAmplitudePct}% ｜ 換手 ${s.avgTurnoverPct}%</div>
+            </div>
+            <div class="sym-right">
+              <div><strong>${fmtPrice(lastClose)}</strong> <span class="${pctClass(periodRet)}">(${signedPct(periodRet, 1)})</span></div>
+              <div class="tag-row">
+                ${s.limitUpDays ? `<span class="mini-tag mini-up">漲停 ${s.limitUpDays}</span>` : ''}
+                ${s.limitDownDays ? `<span class="mini-tag mini-down">跌停 ${s.limitDownDays}</span>` : ''}
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      elSymbolList.querySelectorAll('.sym-item').forEach(el => {
+        el.addEventListener('click', () => {
+          activeSymbol = el.dataset.sym;
+          hoverIdx = -1;
+          renderSymbolList();
+          renderChart();
+          if (activeTab === 'daily') renderTable();
+        });
+      });
+    }
+
+    function getVisibleSlice() {
+      if (!simData || !activeSymbol) return { full: [], slice: [], offset: 0 };
+      const full = simData.dailyRecords[activeSymbol] || [];
+      const count = activeRange === 'all' ? full.length : Math.min(full.length, Number(activeRange));
+      const offset = Math.max(0, full.length - count);
+      return { full, slice: full.slice(offset), offset };
+    }
+
+    function computeMA(full, period) {
+      const res = new Array(full.length).fill(null);
+      let sum = 0;
+      for (let i = 0; i < full.length; i++) {
+        sum += full[i].close;
+        if (i >= period) sum -= full[i - period].close;
+        if (i >= period - 1) res[i] = sum / period;
+      }
+      return res;
+    }
+
+    function renderChart() {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = elCanvas.getBoundingClientRect();
+      const width = Math.max(300, Math.floor(rect.width));
+      const height = 410;
+      elCanvas.width = width * dpr;
+      elCanvas.height = height * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      if (!simData || !activeSymbol) return;
+      const summary = (simData.symbolSummaries || []).find(s => s.symbol === activeSymbol);
+      const { full, slice, offset } = getVisibleSlice();
+      if (!slice.length) return;
+
+      const firstOpen = full[0]?.open || 0;
+      const lastClose = full[full.length - 1]?.close || 0;
+      const totalRet = firstOpen > 0 ? ((lastClose - firstOpen) / firstOpen) * 100 : 0;
+      elChartTitle.textContent = `${activeSymbol} ${summary?.name ?? ''}`;
+      elChartStats.innerHTML = `期末價 <b>${fmtPrice(lastClose)}</b> <span class="${pctClass(totalRet)}">(${signedPct(totalRet)})</span> ｜ 漲停 ${summary?.limitUpDays ?? 0} 天 / 跌停 ${summary?.limitDownDays ?? 0} 天`;
+
+      const ma5 = computeMA(full, 5).slice(offset);
+      const ma20 = computeMA(full, 20).slice(offset);
+      const ma60 = computeMA(full, 60).slice(offset);
+
+      const padL = 12, padR = 64, padT = 18, padB = 26;
+      const plotW = width - padL - padR;
+      const priceH = 260;
+      const gapY = 14;
+      const volTop = padT + priceH + gapY;
+      const volH = height - volTop - padB;
+
+      let minP = Infinity, maxP = -Infinity, maxVol = 1;
+      for (let i = 0; i < slice.length; i++) {
+        const r = slice[i];
+        if (r.low < minP) minP = r.low;
+        if (r.high > maxP) maxP = r.high;
+        if (r.volumeLots > maxVol) maxVol = r.volumeLots;
+        [ma5[i], ma20[i], ma60[i]].forEach(m => {
+          if (m !== null) {
+            if (m < minP) minP = m;
+            if (m > maxP) maxP = m;
+          }
+        });
+      }
+      if (maxP <= minP) { maxP = minP + 1; }
+      const pMargin = (maxP - minP) * 0.08;
+      minP -= pMargin;
+      maxP += pMargin;
+
+      const yOfPrice = (p) => padT + ((maxP - p) / (maxP - minP)) * priceH;
+      const stepX = plotW / slice.length;
+      const candleW = Math.max(2, Math.min(14, stepX * 0.68));
+
+      // Grid & Y labels
+      ctx.strokeStyle = 'rgba(37, 49, 73, 0.7)';
+      ctx.lineWidth = 1;
+      ctx.font = '11px Consolas, monospace';
+      ctx.fillStyle = '#8b9bb4';
+      for (let g = 0; g <= 4; g++) {
+        const py = padT + (priceH / 4) * g;
+        const val = maxP - ((maxP - minP) / 4) * g;
+        ctx.beginPath();
+        ctx.moveTo(padL, py);
+        ctx.lineTo(width - padR, py);
+        ctx.stroke();
+        ctx.fillText(fmtPrice(val), width - padR + 6, py + 4);
+      }
+
+      // Candles & volume
+      for (let i = 0; i < slice.length; i++) {
+        const r = slice[i];
+        const cx = padL + i * stepX + stepX / 2;
+        const prevClose = i + offset > 0 ? full[i + offset - 1].close : r.open;
+        const color = r.close > prevClose ? '#ff4d4f' : r.close < prevClose ? '#18c964' : '#94a3b8';
+
+        // Wick
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(cx, yOfPrice(r.high));
+        ctx.lineTo(cx, yOfPrice(r.low));
+        ctx.stroke();
+
+        // Body
+        const yO = yOfPrice(r.open);
+        const yC = yOfPrice(r.close);
+        const bodyTop = Math.min(yO, yC);
+        const bodyH = Math.max(1.5, Math.abs(yC - yO));
+        ctx.fillStyle = color;
+        ctx.fillRect(cx - candleW / 2, bodyTop, candleW, bodyH);
+
+        // Limit markers
+        if (r.hitLimitUp) {
+          ctx.fillStyle = '#ff4d4f';
+          ctx.fillText('▲', cx - 5, Math.max(padT + 10, yOfPrice(r.high) - 4));
+        } else if (r.hitLimitDown) {
+          ctx.fillStyle = '#18c964';
+          ctx.fillText('▼', cx - 5, Math.min(padT + priceH - 2, yOfPrice(r.low) + 11));
+        }
+
+        // Volume bar
+        const vh = (r.volumeLots / maxVol) * volH;
+        ctx.fillStyle = r.close >= prevClose ? 'rgba(255, 77, 79, 0.55)' : 'rgba(24, 201, 100, 0.55)';
+        ctx.fillRect(cx - candleW / 2, volTop + volH - vh, candleW, vh);
+      }
+
+      // MA lines
+      const drawMa = (arr, color) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < arr.length; i++) {
+          if (arr[i] === null) continue;
+          const cx = padL + i * stepX + stepX / 2;
+          const cy = yOfPrice(arr[i]);
+          if (!started) { ctx.moveTo(cx, cy); started = true; }
+          else ctx.lineTo(cx, cy);
+        }
+        ctx.stroke();
+      };
+      drawMa(ma5, '#fbbf24');
+      drawMa(ma20, '#c084fc');
+      drawMa(ma60, '#38bdf8');
+
+      // Major macro events markers
+      const majorEvents = Array.isArray(simData.majorEvents) ? simData.majorEvents : [];
+      const dayToSliceIdx = new Map();
+      for (let i = 0; i < slice.length; i++) {
+        dayToSliceIdx.set(slice[i].day, i);
+      }
+      const eventsByDay = new Map();
+      let stackTier = 0;
+      let lastEvtX = -999;
+      ctx.font = '11px "Microsoft JhengHei", sans-serif';
+      for (const evt of majorEvents) {
+        if (!eventsByDay.has(evt.day)) eventsByDay.set(evt.day, []);
+        eventsByDay.get(evt.day).push(evt);
+        const idx = dayToSliceIdx.get(evt.day);
+        if (idx === undefined) continue;
+        const cx = padL + idx * stepX + stepX / 2;
+        if (Math.abs(cx - lastEvtX) < 52) {
+          stackTier = (stackTier + 1) % 3;
+        } else {
+          stackTier = 0;
+        }
+        lastEvtX = cx;
+
+        ctx.save();
+        ctx.strokeStyle = evt.color || '#a855f7';
+        ctx.globalAlpha = 0.45;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(cx, padT);
+        ctx.lineTo(cx, volTop + volH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 0.95;
+
+        const labelY = padT + 12 + stackTier * 14;
+        const tw = ctx.measureText(evt.label).width;
+        const tx = Math.max(padL, Math.min(width - padR - tw - 6, cx - tw / 2));
+        ctx.fillStyle = 'rgba(11, 15, 23, 0.82)';
+        ctx.fillRect(tx - 3, labelY - 10, tw + 6, 13);
+        ctx.fillStyle = evt.color || '#e2e8f0';
+        ctx.fillText(evt.label, tx, labelY);
+        ctx.restore();
+      }
+      ctx.font = '11px Consolas, monospace';
+
+      // X-axis labels
+      ctx.fillStyle = '#8b9bb4';
+      const labelStep = Math.max(1, Math.ceil(slice.length / 8));
+      for (let i = 0; i < slice.length; i += labelStep) {
+        const cx = padL + i * stepX + stepX / 2;
+        ctx.fillText(`D${slice[i].day}`, cx - 10, height - 8);
+      }
+
+      // Hover crosshair
+      if (hoverIdx >= 0 && hoverIdx < slice.length) {
+        const r = slice[hoverIdx];
+        const prevClose = hoverIdx + offset > 0 ? full[hoverIdx + offset - 1].close : r.open;
+        const chgPct = prevClose > 0 ? ((r.close - prevClose) / prevClose) * 100 : 0;
+        const cx = padL + hoverIdx * stepX + stepX / 2;
+        ctx.strokeStyle = 'rgba(226, 232, 240, 0.45)';
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(cx, padT);
+        ctx.lineTo(cx, volTop + volH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const limitNote = r.hitLimitUp ? ' <span class="up">[觸漲停]</span>' : r.hitLimitDown ? ' <span class="down">[觸跌停]</span>' : '';
+        const dayEvts = eventsByDay.get(r.day) || [];
+        const evtHtml = dayEvts.map((ev) => `<span style="color:${ev.color}; font-weight:700;">${ev.label} ${ev.headline}</span>`).join(' ｜ ');
+        elOhlcBar.innerHTML = `
+          <span><b>Day ${r.day}</b></span>
+          <span>開:${fmtPrice(r.open)}</span>
+          <span>高:${fmtPrice(r.high)}</span>
+          <span>低:${fmtPrice(r.low)}</span>
+          <span>收:<b class="${pctClass(chgPct)}">${fmtPrice(r.close)} (${signedPct(chgPct)})</b></span>
+          <span>振幅:${r.amplitudePct}%</span>
+          <span>量:${r.volumeLots.toLocaleString()}張</span>
+          <span>換手:${r.turnoverPct}%</span>
+          ${limitNote}
+          ${evtHtml ? `<span style="flex-basis:100%; margin-top:2px;">${evtHtml}</span>` : ''}
+        `;
+      } else {
+        const last = slice[slice.length - 1];
+        elOhlcBar.textContent = `Day ${slice[0].day} ～ Day ${last.day}（共 ${slice.length} 個交易日）｜ 滑鼠移動至圖表查看逐日數據`;
+      }
+    }
+
+    elCanvas.addEventListener('mousemove', (e) => {
+      if (!simData || !activeSymbol) return;
+      const { slice } = getVisibleSlice();
+      if (!slice.length) return;
+      const rect = elCanvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const padL = 12, padR = 64;
+      const plotW = rect.width - padL - padR;
+      if (x < padL || x > padL + plotW) {
+        hoverIdx = -1;
+      } else {
+        hoverIdx = Math.min(slice.length - 1, Math.max(0, Math.floor(((x - padL) / plotW) * slice.length)));
+      }
+      renderChart();
+    });
+    elCanvas.addEventListener('mouseleave', () => {
+      hoverIdx = -1;
+      renderChart();
+    });
+    window.addEventListener('resize', renderChart);
+
+    function renderTable() {
+      if (!simData) {
+        elTableWrap.innerHTML = '<div class="muted" style="padding:14px;">尚未載入資料</div>';
+        return;
+      }
+      if (activeTab === 'daily') {
+        const rows = simData.dailyRecords[activeSymbol] || [];
+        const reversed = [...rows].reverse();
+        elTableWrap.innerHTML = `
+          <table>
+            <thead>
+              <tr>
+                <th>交易日</th><th>開盤</th><th>最高</th><th>最低</th><th>收盤</th><th>漲跌幅</th><th>振幅</th><th>成交量(張)</th><th>換手率</th><th>狀態</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${reversed.map((r, idx) => {
+                const origIdx = rows.length - 1 - idx;
+                const prevClose = origIdx > 0 ? rows[origIdx - 1].close : r.open;
+                const chg = prevClose > 0 ? ((r.close - prevClose) / prevClose) * 100 : 0;
+                const badge = r.hitLimitUp ? '<span class="up">漲停</span>' : r.hitLimitDown ? '<span class="down">跌停</span>' : '-';
+                return `
+                  <tr>
+                    <td>Day ${r.day}</td>
+                    <td>${fmtPrice(r.open)}</td>
+                    <td>${fmtPrice(r.high)}</td>
+                    <td>${fmtPrice(r.low)}</td>
+                    <td class="${pctClass(chg)}">${fmtPrice(r.close)}</td>
+                    <td class="${pctClass(chg)}">${signedPct(chg)}</td>
+                    <td>${r.amplitudePct}%</td>
+                    <td>${r.volumeLots.toLocaleString()}</td>
+                    <td>${r.turnoverPct}%</td>
+                    <td>${badge}</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        `;
+      } else if (activeTab === 'bots') {
+        const bots = [...(simData.botSummaries || [])].sort((a, b) => (b.returnPct ?? 0) - (a.returnPct ?? 0));
+        elTableWrap.innerHTML = `
+          <table>
+            <thead>
+              <tr><th>帳號 ID</th><th>角色名稱</th><th>期初淨值(億)</th><th>期末淨值(億)</th><th>已實現(億)</th><th>未實現(億)</th><th>真實總損益(億)</th><th>真實報酬率</th></tr>
+            </thead>
+            <tbody>
+              ${bots.map(b => {
+                const initEq = b.initialEquity ?? b.initialCash ?? 0;
+                const realized = b.realizedPnl;
+                const unrealized = b.unrealizedPnl;
+                const totalPnl = b.totalPnl ?? (typeof realized === 'number' && typeof unrealized === 'number' ? realized + unrealized : null);
+                return `
+                  <tr>
+                    <td><code>${b.id}</code></td>
+                    <td>${b.name}</td>
+                    <td>${(initEq / 1e8).toFixed(2)}</td>
+                    <td>${(b.finalEquity / 1e8).toFixed(2)}</td>
+                    <td class="${typeof realized === 'number' ? pctClass(realized) : 'muted'}">${typeof realized === 'number' ? (realized / 1e8).toFixed(2) : '-'}</td>
+                    <td class="${typeof unrealized === 'number' ? pctClass(unrealized) : 'muted'}">${typeof unrealized === 'number' ? (unrealized / 1e8).toFixed(2) : '-'}</td>
+                    <td class="${typeof totalPnl === 'number' ? pctClass(totalPnl) : 'muted'}">${typeof totalPnl === 'number' ? (totalPnl / 1e8).toFixed(2) : '-'}</td>
+                    <td class="${pctClass(b.returnPct)}">${signedPct(b.returnPct)}</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        `;
+      } else {
+        const list = simData.symbolSummaries || [];
+        elTableWrap.innerHTML = `
+          <table>
+            <thead>
+              <tr><th>代號</th><th>名稱</th><th>期末價</th><th>平均振幅</th><th>漲停天</th><th>跌停天</th><th>平均換手率</th><th>最大單日漲幅</th><th>最大單日跌幅</th></tr>
+            </thead>
+            <tbody>
+              ${list.map(s => `
+                <tr>
+                  <td>${s.symbol}</td>
+                  <td>${s.name}</td>
+                  <td>${fmtPrice(s.finalPrice)}</td>
+                  <td>${s.avgAmplitudePct}%</td>
+                  <td class="up">${s.limitUpDays}</td>
+                  <td class="down">${s.limitDownDays}</td>
+                  <td>${s.avgTurnoverPct}%</td>
+                  <td class="up">${signedPct(s.maxSingleDayUpPct)}</td>
+                  <td class="down">${signedPct(s.maxSingleDayDownPct)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+      }
+    }
+  </script>
+</body>
+</html>

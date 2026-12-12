@@ -678,10 +678,9 @@ describe('AccountManager & LocalMarketAdapter', () => {
   it('資料驅動 holdingWeight 無償派發底倉、動態註冊新股後指數基準點數維持穩定，且自營商券源借券池與換日借券息正常運作', async () => {
     const m = new LocalMarketAdapter(100_000_000, undefined, undefined, 123);
     const foreignProfile = DEFAULT_BOT_PROFILES.find((b) => b.id === 'foreign_value_1')!;
-    const expectedScale = Math.max(1, DEFAULT_STOCKS.length / 2);
 
     const foreignA = m.getAccountState('foreign_value_1');
-    expect(foreignA.cash).toBe(Math.round(foreignProfile.initialCash * expectedScale));
+    expect(foreignA.cash).toBe(foreignProfile.initialCash);
     expect(foreignA.positions['1001'].quantity).toBeGreaterThan(300_000);
     expect(foreignA.equity).toBeGreaterThan(foreignA.cash);
 
@@ -693,7 +692,7 @@ describe('AccountManager & LocalMarketAdapter', () => {
     const borrow1005 = m.getStockBorrowStatus('1005');
     expect(borrow1005.availableBorrowLots).toBeGreaterThan(0);
 
-    // 嘗試放空超過自營商券源池張數應被擋單
+    // 嘗試放空超過市場券源池張數應被擋單
     await expect(
       m.placeOrder({
         accountId: m.getDefaultPlayerId(),
@@ -703,7 +702,7 @@ describe('AccountManager & LocalMarketAdapter', () => {
         price: 435,
         quantity: 499,
       })
-    ).rejects.toThrow(/自營商券源不足/);
+    ).rejects.toThrow(/市場券源上限不足/);
 
     // 合法範圍內放空 10 張並與買盤成交
     await m.placeOrder({

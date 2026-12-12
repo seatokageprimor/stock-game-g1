@@ -1,5 +1,7 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { LocalMarketAdapter } from '../src/core/LocalMarketAdapter';
 import { MarketMakerBot } from '../src/ai/MarketMakerBot';
@@ -9,6 +11,7 @@ interface CliArgs {
   seeds: number[];
   days: number;
   diag: boolean;
+  worker: boolean;
 }
 
 interface DailySymbolStat {
@@ -54,6 +57,7 @@ function parseArgs(argv: string[]): CliArgs {
   let seeds: number[] = [1];
   let days = 200;
   let diag = false;
+  let worker = false;
   for (const arg of argv) {
     if (arg.startsWith('--seeds=')) {
       const parsed = arg
@@ -71,9 +75,11 @@ function parseArgs(argv: string[]): CliArgs {
       if (Number.isFinite(v) && v > 0) days = Math.floor(v);
     } else if (arg === '--diag') {
       diag = true;
+    } else if (arg === '--worker') {
+      worker = true;
     }
   }
-  return { seeds, days, diag };
+  return { seeds, days, diag, worker };
 }
 
 function calcMean(arr: number[]): number {
@@ -151,6 +157,8 @@ async function runSingleSeed(seed: number, days: number, diag: boolean): Promise
 
   const startIndexPoints = market.getIndexQuote().refPoints;
   const dailyIndexCloses: number[] = [];
+  const majorEvents: Array<{ day: number; label: string; headline: string; color: string }> = [];
+  const recordedEventKeys = new Set<string>();
   const dailyRecords = new Map<string, DailySymbolStat[]>();
   for (const inst of instruments) {
     dailyRecords.set(inst.symbol, []);
@@ -312,6 +320,57 @@ async function runSingleSeed(seed: number, days: number, diag: boolean): Promise
           aboveBand10Pct,
         });
       }
+
+      const feed = market.getNewsFeed(40);
+      for (let i = feed.length - 1; i >= 0; i--) {
+        const item = feed[i];
+        if (item.day !== clock.tradingDay) continue;
+        const h = item.headline;
+        let label = '';
+        let color = '#a855f7';
+        if (h.includes('金融海嘯')) {
+          label = '⚡海嘯';
+          color = '#ef4444';
+        } else if (h.includes('中東戰事')) {
+          label = '⚔戰事';
+          color = '#f97316';
+        } else if (h.includes('中東停火')) {
+          label = '🕊停火';
+          color = '#22c55e';
+        } else if (h.includes('升息循環')) {
+          label = '📈升循環';
+          color = '#f59e0b';
+        } else if (h.includes('降息循環')) {
+          label = '📉降循環';
+          color = '#38bdf8';
+        } else if (h.includes('超級循環')) {
+          label = '🚀超循環';
+          color = '#fb7185';
+        } else if (h.includes('循環反轉')) {
+          label = '💥反轉';
+          color = '#94a3b8';
+        } else if (h.includes('國安基金')) {
+          label = '🛡國安';
+          color = '#eab308';
+        } else if (h.includes('升息')) {
+          const m = h.match(/升息\s*(\d+)\s*碼/);
+          label = m ? `🏦升${m[1]}碼` : '🏦升息';
+          color = '#f43f5e';
+        } else if (h.includes('降息')) {
+          const m = h.match(/降息\s*(\d+)\s*碼/);
+          label = m ? `🏦降${m[1]}碼` : '🏦降息';
+          color = '#2dd4bf';
+        } else if (h.includes('按兵不動')) {
+          label = '🏦不變';
+          color = '#94a3b8';
+        }
+        if (!label) continue;
+        const key = `${item.day}|${label}`;
+        if (recordedEventKeys.has(key)) continue;
+        recordedEventKeys.add(key);
+        majorEvents.push({ day: item.day, label, headline: h, color });
+      }
+
       completedDays += 1;
     }
   }
@@ -421,13 +480,21 @@ async function runSingleSeed(seed: number, days: number, diag: boolean): Promise
 
   const botSummaries = market.getBotProfiles().map((b) => {
     const acc = market.getAccountState(b.id);
-    const retPct = b.initialCash > 0 ? ((acc.equity - b.initialCash) / b.initialCash) * 100 : 0;
+    const unrealizedPnl = Object.values(acc.positions).reduce((s, p) => s + p.unrealizedPnl, 0);
+    const totalPnl = acc.realizedPnl + unrealizedPnl;
+    const baseEquity = acc.initialEquity > 0 ? acc.initialEquity : b.initialCash;
+    const realReturnPct = baseEquity > 0 ? (totalPnl / baseEquity) * 100 : 0;
+    const equityReturnPct = baseEquity > 0 ? ((acc.equity - baseEquity) / baseEquity) * 100 : 0;
     return {
       id: b.id,
       name: b.name,
-      initialCash: b.initialCash,
+      initialEquity: baseEquity,
       finalEquity: acc.equity,
-      returnPct: Math.round(retPct * 100) / 100,
+      realizedPnl: Math.round(acc.realizedPnl),
+      unrealizedPnl: Math.round(unrealizedPnl),
+      totalPnl: Math.round(totalPnl),
+      returnPct: Math.round(realReturnPct * 100) / 100,
+      equityReturnPct: Math.round(equityReturnPct * 100) / 100,
     };
   });
 
@@ -472,6 +539,7 @@ async function runSingleSeed(seed: number, days: number, diag: boolean): Promise
     calibration: calibResult,
     symbolSummaries,
     botSummaries,
+    majorEvents,
     dailyRecords: Object.fromEntries(dailyRecords.entries()),
   };
 
@@ -496,11 +564,43 @@ async function runSingleSeed(seed: number, days: number, diag: boolean): Promise
   return calibResult;
 }
 
+function runSeedWorker(seed: number, days: number, diag: boolean): Promise<SeedCalibrationResult> {
+  return new Promise((resolve, reject) => {
+    const args = [...process.execArgv, process.argv[1], `--seed=${seed}`, `--days=${days}`, '--worker'];
+    if (diag) args.push('--diag');
+    const child = spawn(process.execPath, args, { stdio: 'inherit' });
+    child.on('error', reject);
+    child.on('exit', (code) => {
+      if (code !== 0) {
+        reject(new Error(`Seed ${seed} worker exited with code ${code}`));
+        return;
+      }
+      const outFile = path.resolve(process.cwd(), 'sim-output', `seed-${seed}.json`);
+      const payload = JSON.parse(fs.readFileSync(outFile, 'utf-8')) as { calibration: SeedCalibrationResult };
+      resolve(payload.calibration);
+    });
+  });
+}
+
 async function main() {
-  const { seeds, days, diag } = parseArgs(process.argv.slice(2));
-  const results: SeedCalibrationResult[] = [];
-  for (const seed of seeds) {
-    results.push(await runSingleSeed(seed, days, diag));
+  const { seeds, days, diag, worker } = parseArgs(process.argv.slice(2));
+  let results: SeedCalibrationResult[] = [];
+  if (!worker && seeds.length > 1) {
+    const maxConcurrency = Math.min(seeds.length, Math.max(1, os.cpus().length - 1));
+    console.log(`啟動平行模擬：共 ${seeds.length} 組 Seed × ${days} 天（並行數 ${maxConcurrency}）...`);
+    results = new Array<SeedCalibrationResult>(seeds.length);
+    let nextIdx = 0;
+    const workers = Array.from({ length: maxConcurrency }, async () => {
+      while (nextIdx < seeds.length) {
+        const idx = nextIdx++;
+        results[idx] = await runSeedWorker(seeds[idx], days, diag);
+      }
+    });
+    await Promise.all(workers);
+  } else {
+    for (const seed of seeds) {
+      results.push(await runSingleSeed(seed, days, diag));
+    }
   }
 
   if (results.length > 1) {
