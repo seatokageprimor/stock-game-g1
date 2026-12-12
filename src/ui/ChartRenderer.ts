@@ -1,4 +1,12 @@
-import type { Candle, IntradayPoint } from '../types/market';
+import type { Candle, CandleTimeframe, IntradayPoint } from '../types/market';
+
+export interface CandleRenderOptions {
+  timeframe?: CandleTimeframe;
+  showMa5?: boolean;
+  showMa20?: boolean;
+  showMa60?: boolean;
+  showMa120?: boolean;
+}
 
 export class ChartRenderer {
   private canvas: HTMLCanvasElement;
@@ -7,6 +15,7 @@ export class ChartRenderer {
   private cachedMa5: (number | null)[] = [];
   private cachedMa20: (number | null)[] = [];
   private cachedMa60: (number | null)[] = [];
+  private cachedMa120: (number | null)[] = [];
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -340,6 +349,7 @@ export class ChartRenderer {
     ma5: (number | null)[];
     ma20: (number | null)[];
     ma60: (number | null)[];
+    ma120: (number | null)[];
   } {
     const first = candles[0];
     const last = candles[candles.length - 1];
@@ -349,16 +359,48 @@ export class ChartRenderer {
       this.cachedMa5 = this.calcSMA(candles, 5);
       this.cachedMa20 = this.calcSMA(candles, 20);
       this.cachedMa60 = this.calcSMA(candles, 60);
+      this.cachedMa120 = this.calcSMA(candles, 120);
     }
     return {
       ma5: this.cachedMa5,
       ma20: this.cachedMa20,
       ma60: this.cachedMa60,
+      ma120: this.cachedMa120,
     };
   }
 
+  private formatCandleTimeLabels(
+    ts: number,
+    timeframe: CandleTimeframe
+  ): { axis: string; hud: string } {
+    if (timeframe === '1m') {
+      const day = Math.floor(ts / 240) + 1;
+      const minInDay = Math.max(0, ts % 240);
+      const hh = String(9 + Math.floor(minInDay / 60)).padStart(2, '0');
+      const mm = String(minInDay % 60).padStart(2, '0');
+      return { axis: `D${day}`, hud: `Day ${day} ${hh}:${mm}` };
+    }
+    if (timeframe === '5m') {
+      const day = Math.floor(ts / 48) + 1;
+      const minInDay = Math.max(0, (ts % 48) * 5);
+      const hh = String(9 + Math.floor(minInDay / 60)).padStart(2, '0');
+      const mm = String(minInDay % 60).padStart(2, '0');
+      return { axis: `D${day}`, hud: `Day ${day} ${hh}:${mm}` };
+    }
+    if (timeframe === '1W') {
+      const startDay = ts * 5 + 1;
+      return { axis: `W${ts + 1}`, hud: `W${ts + 1} (D${startDay}~${startDay + 4})` };
+    }
+    if (timeframe === '1M') {
+      const startDay = ts * 20 + 1;
+      return { axis: `M${ts + 1}`, hud: `M${ts + 1} (D${startDay}~${startDay + 19})` };
+    }
+    const day = ts + 1;
+    return { axis: `D${day}`, hud: `Day ${day}` };
+  }
+
   /**
-   * 繪製多週期 K 線圖（支援 MA5 / MA20 / MA60 移動平均線、量能柱狀圖、滾輪縮放與拖曳平移、十字準星查價）
+   * 繪製多週期 K 線圖（支援 MA5 / MA20 / MA60 / MA120 均線與開關、Day X 標記、滾輪縮放與拖曳平移、十字準星查價）
    */
   renderCandles(
     candles: Candle[],
@@ -366,10 +408,16 @@ export class ChartRenderer {
     hoverX: number | null = null,
     volUnit = '張',
     visibleCount = 100,
-    panOffset = 0
+    panOffset = 0,
+    opts: CandleRenderOptions = {}
   ): void {
     const { width, height } = this.canvas;
     const ctx = this.ctx;
+    const timeframe = opts.timeframe ?? '1D';
+    const showMa5 = opts.showMa5 ?? true;
+    const showMa20 = opts.showMa20 ?? true;
+    const showMa60 = opts.showMa60 ?? true;
+    const showMa120 = opts.showMa120 ?? true;
 
     ctx.fillStyle = '#121417';
     ctx.fillRect(0, 0, width, height);
@@ -381,7 +429,7 @@ export class ChartRenderer {
       return;
     }
 
-    const { ma5: fullMa5, ma20: fullMa20, ma60: fullMa60 } = this.getCachedMAs(candles);
+    const { ma5: fullMa5, ma20: fullMa20, ma60: fullMa60, ma120: fullMa120 } = this.getCachedMAs(candles);
 
     const clampedVisible = Math.max(10, Math.min(240, Math.round(visibleCount)));
     const maxPan = Math.max(0, candles.length - clampedVisible);
@@ -392,8 +440,10 @@ export class ChartRenderer {
     const ma5 = fullMa5.slice(startIdx, endIdx);
     const ma20 = fullMa20.slice(startIdx, endIdx);
     const ma60 = fullMa60.slice(startIdx, endIdx);
+    const ma120 = fullMa120.slice(startIdx, endIdx);
 
-    const chartHeight = height * 0.70;
+    const chartHeight = height * 0.67;
+    const axisY = height * 0.71;
     const volTop = height * 0.74;
     const volHeight = height * 0.22;
     const padRight = 68;
@@ -402,9 +452,10 @@ export class ChartRenderer {
     const allPrices: number[] = [];
     for (let i = 0; i < visible.length; i++) {
       allPrices.push(visible[i].high, visible[i].low);
-      if (ma5[i] !== null) allPrices.push(ma5[i]!);
-      if (ma20[i] !== null) allPrices.push(ma20[i]!);
-      if (ma60[i] !== null) allPrices.push(ma60[i]!);
+      if (showMa5 && ma5[i] !== null) allPrices.push(ma5[i]!);
+      if (showMa20 && ma20[i] !== null) allPrices.push(ma20[i]!);
+      if (showMa60 && ma60[i] !== null) allPrices.push(ma60[i]!);
+      if (showMa120 && ma120[i] !== null) allPrices.push(ma120[i]!);
     }
 
     let maxPrice = Math.max(...allPrices);
@@ -507,9 +558,28 @@ export class ChartRenderer {
       ctx.stroke();
     };
 
-    drawMaLine(ma5, '#ffd54f');
-    drawMaLine(ma20, '#e040fb');
-    drawMaLine(ma60, '#29b6f6');
+    if (showMa5) drawMaLine(ma5, '#ffd54f');
+    if (showMa20) drawMaLine(ma20, '#e040fb');
+    if (showMa60) drawMaLine(ma60, '#29b6f6');
+    if (showMa120) drawMaLine(ma120, '#fb923c');
+
+    // X 軸 Day X 刻度標記
+    const labelCount = Math.min(visible.length, Math.max(2, Math.floor(plotWidth / 110)));
+    ctx.fillStyle = '#6e7681';
+    ctx.font = '10px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    let lastAxisText = '';
+    for (let s = 0; s < labelCount; s++) {
+      const idx =
+        labelCount === 1 ? 0 : Math.min(visible.length - 1, Math.round((s / (labelCount - 1)) * (visible.length - 1)));
+      const axisText = this.formatCandleTimeLabels(visible[idx].timestamp, timeframe).axis;
+      if (axisText === lastAxisText && s !== labelCount - 1) continue;
+      lastAxisText = axisText;
+      const x = idx * barSlot + barSlot / 2;
+      ctx.fillText(axisText, Math.max(18, Math.min(plotWidth - 18, x)), axisY);
+    }
+    ctx.textBaseline = 'alphabetic';
 
     ctx.textAlign = 'left';
 
@@ -530,6 +600,8 @@ export class ChartRenderer {
     const activeMa5 = ma5[activeIdx];
     const activeMa20 = ma20[activeIdx];
     const activeMa60 = ma60[activeIdx];
+    const activeMa120 = ma120[activeIdx];
+    const activeTimeLabel = this.formatCandleTimeLabels(visible[activeIdx].timestamp, timeframe).hud;
 
     if (hoverX !== null && hoverX >= 0 && hoverX <= plotWidth) {
       const candle = visible[activeIdx];
@@ -550,7 +622,7 @@ export class ChartRenderer {
       ctx.setLineDash([]);
 
       const volText = this.formatVolLabel(candle.volume, volUnit);
-      const hudText = `開:${candle.open.toFixed(2)}  高:${candle.high.toFixed(2)}  低:${candle.low.toFixed(2)}  收:${candle.close.toFixed(2)}  量:${volText}`;
+      const hudText = `${activeTimeLabel}  開:${candle.open.toFixed(2)}  高:${candle.high.toFixed(2)}  低:${candle.low.toFixed(2)}  收:${candle.close.toFixed(2)}  量:${volText}`;
       ctx.font = 'bold 12px monospace';
       const boxW = ctx.measureText(hudText).width + 16;
       const boxH = 22;
@@ -570,11 +642,13 @@ export class ChartRenderer {
       const legY = 38;
       ctx.font = 'bold 11.5px monospace';
       const items = [
-        { label: `MA5:${activeMa5 !== null ? activeMa5.toFixed(2) : '-'}`, color: '#ffd54f' },
-        { label: `MA20:${activeMa20 !== null ? activeMa20.toFixed(2) : '-'}`, color: '#e040fb' },
-        { label: `MA60:${activeMa60 !== null ? activeMa60.toFixed(2) : '-'}`, color: '#29b6f6' },
+        { label: `MA5:${activeMa5 !== null ? activeMa5.toFixed(2) : '-'}`, color: '#ffd54f', on: showMa5 },
+        { label: `MA20:${activeMa20 !== null ? activeMa20.toFixed(2) : '-'}`, color: '#e040fb', on: showMa20 },
+        { label: `MA60:${activeMa60 !== null ? activeMa60.toFixed(2) : '-'}`, color: '#29b6f6', on: showMa60 },
+        { label: `MA120:${activeMa120 !== null ? activeMa120.toFixed(2) : '-'}`, color: '#fb923c', on: showMa120 },
       ];
       for (const it of items) {
+        if (!it.on) continue;
         ctx.fillStyle = it.color;
         ctx.fillText(it.label, legX, legY);
         legX += ctx.measureText(it.label).width + 14;
@@ -586,11 +660,14 @@ export class ChartRenderer {
       ctx.font = 'bold 12px monospace';
       ctx.textBaseline = 'middle';
       const items = [
-        { label: `MA5: ${activeMa5 !== null ? activeMa5.toFixed(2) : '-'}`, color: '#ffd54f' },
-        { label: `MA20: ${activeMa20 !== null ? activeMa20.toFixed(2) : '-'}`, color: '#e040fb' },
-        { label: `MA60: ${activeMa60 !== null ? activeMa60.toFixed(2) : '-'}`, color: '#29b6f6' },
+        { label: activeTimeLabel, color: '#9aa5be', on: true },
+        { label: `MA5: ${activeMa5 !== null ? activeMa5.toFixed(2) : '-'}`, color: '#ffd54f', on: showMa5 },
+        { label: `MA20: ${activeMa20 !== null ? activeMa20.toFixed(2) : '-'}`, color: '#e040fb', on: showMa20 },
+        { label: `MA60: ${activeMa60 !== null ? activeMa60.toFixed(2) : '-'}`, color: '#29b6f6', on: showMa60 },
+        { label: `MA120: ${activeMa120 !== null ? activeMa120.toFixed(2) : '-'}`, color: '#fb923c', on: showMa120 },
       ];
       for (const it of items) {
+        if (!it.on) continue;
         ctx.fillStyle = it.color;
         ctx.fillText(it.label, legX, legY);
         legX += ctx.measureText(it.label).width + 16;

@@ -529,7 +529,7 @@
         font-family: ui-monospace, Consolas, monospace;
       }
 
-      #start-modal, #flow-modal, #news-modal, #perf-modal, #trades-modal, #overview-modal {
+      #start-modal, #flow-modal, #news-modal, #perf-modal, #trades-modal, #overview-modal, #chart-modal {
         position: fixed;
         inset: 0;
         background: rgba(10, 14, 22, 0.88);
@@ -537,6 +537,50 @@
         align-items: center;
         justify-content: center;
         z-index: 999;
+      }
+      #chart-box {
+        background: #141926;
+        border: 1px solid #33415c;
+        border-radius: 10px;
+        padding: 14px 18px;
+        width: 94vw;
+        max-width: 1440px;
+        height: 88vh;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        box-shadow: 0 12px 40px rgba(0, 0, 0, 0.7);
+      }
+      #chart-modal-canvas {
+        width: 100%;
+        flex: 1;
+        min-height: 0;
+        background: #07080a;
+        border: 1px solid #262e42;
+        border-radius: 6px;
+        display: block;
+      }
+      .chart-stage {
+        position: relative;
+      }
+      .btn-chart-float {
+        position: absolute;
+        top: 6px;
+        right: 8px;
+        z-index: 5;
+        background: rgba(20, 25, 38, 0.82);
+        color: #cbd5e1;
+        border: 1px solid #33415c;
+        border-radius: 4px;
+        padding: 3px 8px;
+        font-size: 11.5px;
+        cursor: pointer;
+        opacity: 0.85;
+      }
+      .btn-chart-float:hover {
+        opacity: 1;
+        background: #232d42;
+        color: #fff;
       }
       #start-box {
         background: #141926;
@@ -1066,6 +1110,36 @@
       </div>
     </div>
 
+    <div id="chart-modal">
+      <div id="chart-box">
+        <div class="flow-header" style="margin-bottom:0;">
+          <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;">
+            <span id="chart-modal-title" style="font-size:17px;font-weight:bold;color:#fff;">📈 獨立放大走勢圖</span>
+            <span id="chart-modal-quote" style="font-size:14px;font-weight:bold;font-family:monospace;"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div class="tf-group" id="chart-modal-ma-group" title="開關均線顯示">
+              <button class="btn-tf active" data-ma="showMa5" style="color:#ffd54f;">MA5</button>
+              <button class="btn-tf active" data-ma="showMa20" style="color:#e040fb;">MA20</button>
+              <button class="btn-tf active" data-ma="showMa60" style="color:#29b6f6;">MA60</button>
+              <button class="btn-tf active" data-ma="showMa120" style="color:#fb923c;">MA120</button>
+            </div>
+            <div class="tf-group" id="chart-modal-tf-group">
+              <button class="btn-tf active" data-tf="INTRADAY">分時</button>
+              <button class="btn-tf" data-tf="1m">1分K</button>
+              <button class="btn-tf" data-tf="5m">5分K</button>
+              <button class="btn-tf" data-tf="1D">日K</button>
+              <button class="btn-tf" data-tf="1W">周K</button>
+              <button class="btn-tf" data-tf="1M">月K</button>
+            </div>
+            <button id="btn-chart-close" style="background:#2b3447;color:#e6ebf5;">關閉 (Esc)</button>
+          </div>
+        </div>
+        <div style="font-size:11.5px;color:#8b98b8;">滾輪縮放 K 線根數（10～240 根）｜左鍵按住拖曳平移歷史｜雙擊重置縮放與位置｜按 [ 或 ] 快速切換</div>
+        <canvas id="chart-modal-canvas" width="1280" height="620"></canvas>
+      </div>
+    </div>
+
     <div id="left">
       <div class="top-meta-bar">
         <span id="account-bar" style="font-family:monospace;">載入帳戶中...</span>
@@ -1140,10 +1214,19 @@
           <button class="btn-tf" data-tf="1W">周K</button>
           <button class="btn-tf" data-tf="1M">月K</button>
         </div>
+        <div class="tf-group" id="ma-toggle-group" title="開關均線顯示">
+          <button class="btn-tf active" data-ma="showMa5" style="color:#ffd54f;">MA5</button>
+          <button class="btn-tf active" data-ma="showMa20" style="color:#e040fb;">MA20</button>
+          <button class="btn-tf active" data-ma="showMa60" style="color:#29b6f6;">MA60</button>
+          <button class="btn-tf active" data-ma="showMa120" style="color:#fb923c;">MA120</button>
+        </div>
         <span id="tf-info" style="font-size:11.5px;color:#7c88a6;">試撮 60s → 盤中 600s (09:00~13:00) → 收盤試撮 60s → 休息 60s</span>
       </div>
 
-      <canvas id="chart" width="800" height="390"></canvas>
+      <div class="chart-stage">
+        <button id="btn-chart-expand" class="btn-chart-float" title="放大獨立檢視 K 線視窗（快捷鍵 [ 或 ]）">[ ] 放大</button>
+        <canvas id="chart" width="800" height="390"></canvas>
+      </div>
 
       <div class="panel">
         <div style="font-size:12.5px;color:#8b98b8;">未成交委託（點擊刪單）：</div>

@@ -538,6 +538,18 @@ function boot() {
   installConsoleApi();
   const canvas = document.getElementById('chart') as HTMLCanvasElement;
   const renderer = new ChartRenderer(canvas);
+  const chartModal = document.getElementById('chart-modal') as HTMLDivElement;
+  const chartModalCanvas = document.getElementById('chart-modal-canvas') as HTMLCanvasElement;
+  const modalRenderer = new ChartRenderer(chartModalCanvas);
+  const chartModalTitleEl = document.getElementById('chart-modal-title') as HTMLSpanElement;
+  const chartModalQuoteEl = document.getElementById('chart-modal-quote') as HTMLSpanElement;
+  let chartModalHoverX: number | null = null;
+  const maVisibility = {
+    showMa5: true,
+    showMa20: true,
+    showMa60: true,
+    showMa120: true,
+  };
 
   const startModal = document.getElementById('start-modal') as HTMLDivElement;
   const flowModal = document.getElementById('flow-modal') as HTMLDivElement;
@@ -1321,94 +1333,172 @@ function boot() {
     flowModal.style.display = 'none';
   };
 
-  function updateChartPointer(clientX: number) {
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const scaleX = canvas.width / rect.width;
-    chartHoverX = (clientX - rect.left) * scaleX;
+  function bindChartInteractions(
+    targetCanvas: HTMLCanvasElement,
+    setHoverX: (x: number | null) => void
+  ): void {
+    const updatePointer = (clientX: number) => {
+      const rect = targetCanvas.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const scaleX = targetCanvas.width / rect.width;
+      setHoverX((clientX - rect.left) * scaleX);
+    };
+
+    let isDragging = false;
+    let dragStartX = 0;
+    let dragStartPan = 0;
+
+    targetCanvas.addEventListener('mousemove', (e) => {
+      updatePointer(e.clientX);
+      if (isDragging && currentViewMode !== 'INTRADAY') {
+        const rect = targetCanvas.getBoundingClientRect();
+        if (rect.width > 0) {
+          const plotW = Math.max(100, targetCanvas.width - 68);
+          const dxCanvas = (e.clientX - dragStartX) * (targetCanvas.width / rect.width);
+          const barSlot = plotW / Math.max(chartVisibleCount, 10);
+          const deltaBars = Math.round(dxCanvas / barSlot);
+          const maxPan = Math.max(0, market.getCandles(currentSymbol, 360, currentViewMode).length - chartVisibleCount);
+          chartPanOffset = Math.max(0, Math.min(maxPan, dragStartPan + deltaBars));
+        }
+      }
+    });
+    targetCanvas.addEventListener('mousedown', (e) => {
+      updatePointer(e.clientX);
+      if (e.button === 0 && currentViewMode !== 'INTRADAY') {
+        isDragging = true;
+        dragStartX = e.clientX;
+        dragStartPan = chartPanOffset;
+      }
+    });
+    window.addEventListener('mouseup', () => {
+      isDragging = false;
+    });
+    targetCanvas.addEventListener('mouseleave', () => {
+      setHoverX(null);
+    });
+    targetCanvas.addEventListener(
+      'wheel',
+      (e) => {
+        if (currentViewMode === 'INTRADAY') return;
+        e.preventDefault();
+        const totalAvail = market.getCandles(currentSymbol, 360, currentViewMode).length;
+        const minCount = 10;
+        const maxCount = Math.max(minCount, Math.min(240, totalAvail || 240));
+        const effectiveOld = Math.min(chartVisibleCount, maxCount);
+        const step = Math.max(2, Math.round(effectiveOld * 0.16));
+        const nextCount =
+          e.deltaY < 0
+            ? Math.max(minCount, effectiveOld - step)
+            : Math.min(maxCount, effectiveOld + step);
+        if (nextCount === chartVisibleCount && nextCount === effectiveOld) return;
+
+        // 若已往左平移查看歷史，依游標相對位置保持錨點比例；靠右最新時維持貼齊右側
+        if (chartPanOffset > 0) {
+          const rect = targetCanvas.getBoundingClientRect();
+          const plotW = Math.max(100, targetCanvas.width - 68);
+          const pointerX = rect.width > 0 ? (e.clientX - rect.left) * (targetCanvas.width / rect.width) : plotW;
+          const rightRatio = Math.max(0, Math.min(1, 1 - pointerX / plotW));
+          const deltaCount = effectiveOld - nextCount;
+          const maxPan = Math.max(0, totalAvail - nextCount);
+          chartPanOffset = Math.max(0, Math.min(maxPan, Math.round(chartPanOffset + deltaCount * rightRatio)));
+        }
+        chartVisibleCount = nextCount;
+      },
+      { passive: false }
+    );
+    targetCanvas.addEventListener('dblclick', () => {
+      if (currentViewMode === 'INTRADAY') return;
+      chartVisibleCount = 100;
+      chartPanOffset = 0;
+    });
+    targetCanvas.addEventListener(
+      'touchstart',
+      (e) => {
+        if (e.touches.length > 0) updatePointer(e.touches[0].clientX);
+      },
+      { passive: true }
+    );
+    targetCanvas.addEventListener(
+      'touchmove',
+      (e) => {
+        if (e.touches.length > 0) updatePointer(e.touches[0].clientX);
+      },
+      { passive: true }
+    );
   }
 
-  let isDraggingChart = false;
-  let dragStartX = 0;
-  let dragStartPan = 0;
+  bindChartInteractions(canvas, (x) => {
+    chartHoverX = x;
+  });
+  bindChartInteractions(chartModalCanvas, (x) => {
+    chartModalHoverX = x;
+  });
 
-  canvas.addEventListener('mousemove', (e) => {
-    updateChartPointer(e.clientX);
-    if (isDraggingChart && currentViewMode !== 'INTRADAY') {
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width > 0) {
-        const plotW = Math.max(100, canvas.width - 68);
-        const dxCanvas = (e.clientX - dragStartX) * (canvas.width / rect.width);
-        const barSlot = plotW / Math.max(chartVisibleCount, 15);
-        const deltaBars = Math.round(dxCanvas / barSlot);
-        const maxPan = Math.max(0, market.getCandles(currentSymbol, 360, currentViewMode).length - chartVisibleCount);
-        chartPanOffset = Math.max(0, Math.min(maxPan, dragStartPan + deltaBars));
+  function syncChartModalCanvasSize(): void {
+    const rect = chartModalCanvas.getBoundingClientRect();
+    if (rect.width > 200 && rect.height > 150) {
+      const nextW = Math.round(rect.width);
+      const nextH = Math.round(rect.height);
+      if (chartModalCanvas.width !== nextW || chartModalCanvas.height !== nextH) {
+        chartModalCanvas.width = nextW;
+        chartModalCanvas.height = nextH;
       }
     }
+  }
+
+  function openChartModal(): void {
+    if (!gameStarted) return;
+    chartModal.style.display = 'flex';
+    syncChartModalCanvasSize();
+  }
+
+  function closeChartModal(): void {
+    chartModal.style.display = 'none';
+    chartModalHoverX = null;
+  }
+
+  function handleMaToggleClick(e: Event): void {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-ma]');
+    if (!btn) return;
+    const key = btn.dataset.ma as keyof typeof maVisibility | undefined;
+    if (!key || !(key in maVisibility)) return;
+    maVisibility[key] = !maVisibility[key];
+    document.querySelectorAll<HTMLButtonElement>(`button[data-ma="${key}"]`).forEach((el) => {
+      el.classList.toggle('active', maVisibility[key]);
+    });
+  }
+
+  document.getElementById('ma-toggle-group')!.addEventListener('click', handleMaToggleClick);
+  document.getElementById('chart-modal-ma-group')!.addEventListener('click', handleMaToggleClick);
+
+  document.getElementById('btn-chart-expand')!.onclick = () => {
+    if (chartModal.style.display === 'flex') {
+      closeChartModal();
+    } else {
+      openChartModal();
+    }
+  };
+  document.getElementById('btn-chart-close')!.onclick = closeChartModal;
+  chartModal.addEventListener('click', (e) => {
+    if (e.target === chartModal) closeChartModal();
   });
-  canvas.addEventListener('mousedown', (e) => {
-    updateChartPointer(e.clientX);
-    if (e.button === 0 && currentViewMode !== 'INTRADAY') {
-      isDraggingChart = true;
-      dragStartX = e.clientX;
-      dragStartPan = chartPanOffset;
+  window.addEventListener('resize', () => {
+    if (chartModal.style.display === 'flex') {
+      syncChartModalCanvasSize();
     }
   });
-  window.addEventListener('mouseup', () => {
-    isDraggingChart = false;
-  });
-  canvas.addEventListener('mouseleave', () => {
-    chartHoverX = null;
-  });
-  canvas.addEventListener(
-    'wheel',
-    (e) => {
-      if (currentViewMode === 'INTRADAY') return;
+  window.addEventListener('keydown', (e) => {
+    if (!gameStarted) return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if (e.key === '[' || e.key === ']') {
       e.preventDefault();
-      const totalAvail = market.getCandles(currentSymbol, 360, currentViewMode).length;
-      const minCount = 10;
-      const maxCount = Math.max(minCount, Math.min(240, totalAvail || 240));
-      const effectiveOld = Math.min(chartVisibleCount, maxCount);
-      const step = Math.max(2, Math.round(effectiveOld * 0.16));
-      const nextCount =
-        e.deltaY < 0
-          ? Math.max(minCount, effectiveOld - step)
-          : Math.min(maxCount, effectiveOld + step);
-      if (nextCount === chartVisibleCount && nextCount === effectiveOld) return;
-
-      // 若已往左平移查看歷史，依游標相對位置保持錨點比例；靠右最新時維持貼齊右側
-      if (chartPanOffset > 0) {
-        const rect = canvas.getBoundingClientRect();
-        const plotW = Math.max(100, canvas.width - 68);
-        const pointerX = rect.width > 0 ? (e.clientX - rect.left) * (canvas.width / rect.width) : plotW;
-        const rightRatio = Math.max(0, Math.min(1, 1 - pointerX / plotW));
-        const deltaCount = effectiveOld - nextCount;
-        const maxPan = Math.max(0, totalAvail - nextCount);
-        chartPanOffset = Math.max(0, Math.min(maxPan, Math.round(chartPanOffset + deltaCount * rightRatio)));
-      }
-      chartVisibleCount = nextCount;
-    },
-    { passive: false }
-  );
-  canvas.addEventListener('dblclick', () => {
-    if (currentViewMode === 'INTRADAY') return;
-    chartVisibleCount = 100;
-    chartPanOffset = 0;
+      if (chartModal.style.display === 'flex') closeChartModal();
+      else openChartModal();
+    } else if (e.key === 'Escape' && chartModal.style.display === 'flex') {
+      closeChartModal();
+    }
   });
-  canvas.addEventListener(
-    'touchstart',
-    (e) => {
-      if (e.touches.length > 0) updateChartPointer(e.touches[0].clientX);
-    },
-    { passive: true }
-  );
-  canvas.addEventListener(
-    'touchmove',
-    (e) => {
-      if (e.touches.length > 0) updateChartPointer(e.touches[0].clientX);
-    },
-    { passive: true }
-  );
 
   function persistNow() {
     if (!gameStarted) return;
@@ -1578,14 +1668,23 @@ function boot() {
     });
   }
 
+  function applyTimeframeSelection(tf: ChartViewMode): void {
+    currentViewMode = tf;
+    chartPanOffset = 0;
+    document.querySelectorAll<HTMLButtonElement>('#tf-group .btn-tf, #chart-modal-tf-group .btn-tf').forEach((el) => {
+      el.classList.toggle('active', el.dataset.tf === tf);
+    });
+  }
+
   document.getElementById('tf-group')!.onmousedown = (e) => {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-tf]');
     if (!btn) return;
-    currentViewMode = btn.dataset.tf as ChartViewMode;
-    chartPanOffset = 0;
-    document.querySelectorAll('#tf-group .btn-tf').forEach((el) => {
-      el.classList.toggle('active', el === btn);
-    });
+    applyTimeframeSelection(btn.dataset.tf as ChartViewMode);
+  };
+  document.getElementById('chart-modal-tf-group')!.onmousedown = (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-tf]');
+    if (!btn) return;
+    applyTimeframeSelection(btn.dataset.tf as ChartViewMode);
   };
 
   document.getElementById('speed-group')!.onmousedown = (e) => {
@@ -2327,25 +2426,41 @@ function boot() {
     }
 
     const volUnit = isIndex ? '億' : isFutures ? '口' : '張';
-    if (currentViewMode === 'INTRADAY') {
-      renderer.renderIntraday(
-        market.getIntradayPoints(currentSymbol),
-        refPrice,
-        ob.limitUp,
-        ob.limitDown,
-        ob.lastPrice,
-        chartHoverX,
-        volUnit
-      );
-    } else {
-      renderer.renderCandles(
-        market.getCandles(currentSymbol, 360, currentViewMode),
-        ob.lastPrice,
-        chartHoverX,
-        volUnit,
-        chartVisibleCount,
-        chartPanOffset
-      );
+    const drawTargetChart = (targetRenderer: ChartRenderer, hoverX: number | null) => {
+      if (currentViewMode === 'INTRADAY') {
+        targetRenderer.renderIntraday(
+          market.getIntradayPoints(currentSymbol),
+          refPrice,
+          ob.limitUp,
+          ob.limitDown,
+          ob.lastPrice,
+          hoverX,
+          volUnit
+        );
+      } else {
+        targetRenderer.renderCandles(
+          market.getCandles(currentSymbol, 360, currentViewMode),
+          ob.lastPrice,
+          hoverX,
+          volUnit,
+          chartVisibleCount,
+          chartPanOffset,
+          { timeframe: currentViewMode, ...maVisibility }
+        );
+      }
+    };
+
+    drawTargetChart(renderer, chartHoverX);
+
+    if (chartModal.style.display === 'flex') {
+      syncChartModalCanvasSize();
+      const label = symbolSelect.selectedOptions[0]?.textContent ?? currentSymbol;
+      chartModalTitleEl.textContent = `📈 ${label}`;
+      const diffPct = refPrice > 0 ? ((ob.lastPrice - refPrice) / refPrice) * 100 : 0;
+      const sign = diffPct > 0 ? '+' : '';
+      chartModalQuoteEl.style.color = diffPct > 0 ? '#ff4d4f' : diffPct < 0 ? '#18c964' : '#cbd5e1';
+      chartModalQuoteEl.textContent = `${ob.lastPrice.toFixed(2)} (${sign}${diffPct.toFixed(2)}%)`;
+      drawTargetChart(modalRenderer, chartModalHoverX);
     }
   }
 
