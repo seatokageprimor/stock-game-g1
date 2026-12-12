@@ -1643,7 +1643,6 @@ export async function executeMomentumWhaleStrategy(
   const { market, rng } = ctx;
   if (market.isEtfSymbol(symbol)) return;
   const isFutures = market.isFuturesSymbol(symbol);
-  if (isFutures && bot.group === 'FOREIGN') return;
   const isForeignHf = bot.group === 'FOREIGN';
 
   const clock = market.getGameClock();
