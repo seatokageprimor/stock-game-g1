@@ -160,6 +160,7 @@ export class SaveManager {
       flowHistoryByDay: snap.flowHistoryByDay ?? {},
       botBrokers: snap.botBrokers ?? {},
       brokerFlowHistoryByDay: snap.brokerFlowHistoryByDay ?? {},
+      playerTradeMarks: snap.playerTradeMarks ?? {},
       newsFeed: Array.isArray(snap.newsFeed) ? snap.newsFeed : [],
       newsSchedule: snap.newsSchedule ?? {
         flashRolledDay: 0,

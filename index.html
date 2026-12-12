@@ -529,7 +529,7 @@
         font-family: ui-monospace, Consolas, monospace;
       }
 
-      #start-modal, #flow-modal, #news-modal, #perf-modal, #trades-modal, #overview-modal, #chart-modal {
+      #start-modal, #flow-modal, #news-modal, #perf-modal, #trades-modal, #overview-modal, #holdings-modal, #chart-modal {
         position: fixed;
         inset: 0;
         background: rgba(10, 14, 22, 0.88);
@@ -858,12 +858,12 @@
         border: 1px solid #232b3e;
         border-radius: 6px;
       }
-      #overview-box {
+      #overview-box, #holdings-box {
         background: #141926;
         border: 1px solid #2d374e;
         border-radius: 8px;
         padding: 18px 22px;
-        width: 900px;
+        width: 920px;
         max-width: 96vw;
         max-height: 86vh;
         display: flex;
@@ -1110,6 +1110,58 @@
       </div>
     </div>
 
+    <div id="holdings-modal">
+      <div id="holdings-box">
+        <div class="flow-header">
+          <div>
+            <div style="font-size:17px;font-weight:bold;color:#fff;">💼 證券戶庫存持股</div>
+            <div id="holdings-subtitle" style="font-size:12px;color:#8b98b8;margin-top:3px;">點擊任一列可切換至該標的｜現股／ETF 1張 = 1,000 股｜指數期貨 1口 = 100 元／點</div>
+          </div>
+          <button id="btn-holdings-close" style="background:#2b3447;color:#e6ebf5;">關閉</button>
+        </div>
+        <div class="perf-kpi-grid" style="margin-top:6px;margin-bottom:8px;">
+          <div class="perf-card">
+            <div class="perf-card-label">總成本（持倉投入）</div>
+            <div class="perf-card-val" id="holdings-total-cost">$0</div>
+            <div class="perf-card-sub" id="holdings-count-sub">0 檔庫存</div>
+          </div>
+          <div class="perf-card">
+            <div class="perf-card-label">總市值／合約價值</div>
+            <div class="perf-card-val" id="holdings-total-value">$0</div>
+            <div class="perf-card-sub" id="holdings-net-exposure-sub">多空部位合計</div>
+          </div>
+          <div class="perf-card">
+            <div class="perf-card-label">未實現總損益</div>
+            <div class="perf-card-val" id="holdings-total-pnl">$0</div>
+            <div class="perf-card-sub" id="holdings-total-pnl-pct">0.00%</div>
+          </div>
+          <div class="perf-card">
+            <div class="perf-card-label">已實現損益／可用現金</div>
+            <div class="perf-card-val" id="holdings-realized-pnl">$0</div>
+            <div class="perf-card-sub" id="holdings-avail-cash">可用: $0</div>
+          </div>
+        </div>
+        <div id="holdings-table-wrap" class="overview-table-wrap">
+          <table class="overview-table">
+            <thead>
+              <tr id="holdings-thead-row">
+                <th data-sort-key="symbol" style="cursor:pointer;user-select:none;">代號 <span class="sort-ind"></span></th>
+                <th data-sort-key="name" style="cursor:pointer;user-select:none;">名稱 / 方向 <span class="sort-ind"></span></th>
+                <th data-sort-key="qty" style="cursor:pointer;user-select:none;">庫存 <span class="sort-ind"></span></th>
+                <th data-sort-key="avgPrice" style="cursor:pointer;user-select:none;">成本均價 <span class="sort-ind"></span></th>
+                <th data-sort-key="lastPrice" style="cursor:pointer;user-select:none;">現價 <span class="sort-ind"></span></th>
+                <th data-sort-key="cost" style="cursor:pointer;user-select:none;">總成本 <span class="sort-ind"></span></th>
+                <th data-sort-key="marketValue" style="cursor:pointer;user-select:none;">市值 <span class="sort-ind"></span></th>
+                <th data-sort-key="unrealizedPnl" style="cursor:pointer;user-select:none;">未實現損益 <span class="sort-ind">▼</span></th>
+                <th data-sort-key="pnlPct" style="cursor:pointer;user-select:none;">報酬率 <span class="sort-ind"></span></th>
+              </tr>
+            </thead>
+            <tbody id="holdings-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
     <div id="chart-modal">
       <div id="chart-box">
         <div class="flow-header" style="margin-bottom:0;">
@@ -1123,6 +1175,7 @@
               <button class="btn-tf active" data-ma="showMa20" style="color:#e040fb;">MA20</button>
               <button class="btn-tf active" data-ma="showMa60" style="color:#29b6f6;">MA60</button>
               <button class="btn-tf active" data-ma="showMa120" style="color:#fb923c;">MA120</button>
+              <button class="btn-tf active" data-ma="showTradeMarks" style="color:#f8fafc;">買賣點</button>
             </div>
             <div class="tf-group" id="chart-modal-tf-group">
               <button class="btn-tf active" data-tf="INTRADAY">分時</button>
@@ -1148,6 +1201,7 @@
           <button id="btn-open-perf" class="btn-perf" title="查看個人交易勝率、歷史損益曲線與最大回撤">🏆 戰績</button>
           <button id="btn-open-flow" class="btn-flow" title="查看當日即時／盤後籌碼買賣超">📊 籌碼</button>
           <button id="btn-open-overview" class="btn-flow" title="查看所有個股與 ETF 漲跌幅、成交量與籌碼一覽">📋 個股一覽</button>
+          <button id="btn-open-holdings" class="btn-flow" title="查看目前庫存持股、成本、張數與未實現損益">💼 持股</button>
           <div id="speed-group" class="speed-group" title="切換模擬推進倍速（1x=現實1:1｜30x=標準速度）">
             <button class="btn-speed" data-speed="1">1x</button>
             <button class="btn-speed" data-speed="10">10x</button>
@@ -1219,6 +1273,7 @@
           <button class="btn-tf active" data-ma="showMa20" style="color:#e040fb;">MA20</button>
           <button class="btn-tf active" data-ma="showMa60" style="color:#29b6f6;">MA60</button>
           <button class="btn-tf active" data-ma="showMa120" style="color:#fb923c;">MA120</button>
+          <button class="btn-tf active" data-ma="showTradeMarks" style="color:#f8fafc;">買賣點</button>
         </div>
         <span id="tf-info" style="font-size:11.5px;color:#7c88a6;">試撮 60s → 盤中 600s (09:00~13:00) → 收盤試撮 60s → 休息 60s</span>
       </div>

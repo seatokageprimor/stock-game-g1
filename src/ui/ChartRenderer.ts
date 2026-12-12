@@ -6,6 +6,8 @@ export interface CandleRenderOptions {
   showMa20?: boolean;
   showMa60?: boolean;
   showMa120?: boolean;
+  showTradeMarks?: boolean;
+  tradeMarks?: Record<number, 'B' | 'S' | 'T'>;
 }
 
 export class ChartRenderer {
@@ -418,6 +420,8 @@ export class ChartRenderer {
     const showMa20 = opts.showMa20 ?? true;
     const showMa60 = opts.showMa60 ?? true;
     const showMa120 = opts.showMa120 ?? true;
+    const showTradeMarks = opts.showTradeMarks ?? true;
+    const tradeMarks = opts.tradeMarks;
 
     ctx.fillStyle = '#121417';
     ctx.fillRect(0, 0, width, height);
@@ -497,8 +501,12 @@ export class ChartRenderer {
     ctx.fillText(`0${volUnit}`, plotWidth + 6, height - 4);
 
     let maxVolIdx = 0;
+    let maxHighIdx = 0;
+    let minLowIdx = 0;
     visible.forEach((c, idx) => {
       if (c.volume >= visible[maxVolIdx].volume) maxVolIdx = idx;
+      if (c.high >= visible[maxHighIdx].high) maxHighIdx = idx;
+      if (c.low <= visible[minLowIdx].low) minLowIdx = idx;
     });
 
     visible.forEach((c, idx) => {
@@ -563,6 +571,81 @@ export class ChartRenderer {
     if (showMa60) drawMaLine(ma60, '#29b6f6');
     if (showMa120) drawMaLine(ma120, '#fb923c');
 
+    // 玩家買賣點標記（B=買進、S=賣出、T=同根既有買又有賣）
+    if (showTradeMarks && tradeMarks) {
+      ctx.font = 'bold 10px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let idx = 0; idx < visible.length; idx++) {
+        const mark = tradeMarks[visible[idx].timestamp];
+        if (!mark) continue;
+        const xCenter = idx * barSlot + barSlot / 2;
+        const yMarker =
+          mark === 'B'
+            ? Math.min(axisY - 12, priceToY(visible[idx].low) + 12)
+            : Math.max(30, priceToY(visible[idx].high) - 12);
+        const bgColor = mark === 'B' ? '#d32f2f' : mark === 'S' ? '#15803d' : '#d97706';
+        ctx.fillStyle = bgColor;
+        ctx.beginPath();
+        ctx.roundRect(xCenter - 7, yMarker - 7, 14, 14, 3);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(mark, xCenter, yMarker + 0.5);
+      }
+      ctx.textBaseline = 'alphabetic';
+    }
+
+    // 圖內可視區間最高價與最低價標記
+    const drawExtremePriceTag = (idx: number, price: number, isHigh: boolean) => {
+      const xCenter = idx * barSlot + barSlot / 2;
+      const tipY = priceToY(price);
+      const markOnBar = showTradeMarks && tradeMarks ? tradeMarks[visible[idx].timestamp] : undefined;
+      const hasTopBadge = markOnBar === 'S' || markOnBar === 'T';
+      const hasBottomBadge = markOnBar === 'B';
+
+      let tagY: number;
+      if (isHigh) {
+        tagY = hasTopBadge
+          ? tipY - 26 >= 22
+            ? tipY - 26
+            : tipY + 14
+          : Math.max(22, tipY - 12);
+      } else {
+        tagY = hasBottomBadge
+          ? tipY + 26 <= axisY - 12
+            ? tipY + 26
+            : tipY - 14
+          : Math.min(axisY - 12, tipY + 12);
+      }
+
+      const text = isHigh ? `▼ ${price.toFixed(2)}` : `▲ ${price.toFixed(2)}`;
+      ctx.font = 'bold 10.5px monospace';
+      const textW = ctx.measureText(text).width;
+      const boxW = textW + 8;
+      const boxH = 15;
+      const boxX = Math.max(2, Math.min(plotWidth - boxW - 2, xCenter - boxW / 2));
+      const boxY = tagY - boxH / 2;
+
+      ctx.fillStyle = 'rgba(11, 14, 20, 0.84)';
+      ctx.strokeStyle = isHigh ? 'rgba(248, 113, 113, 0.6)' : 'rgba(74, 222, 128, 0.6)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(boxX, boxY, boxW, boxH, 3);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = isHigh ? '#fca5a5' : '#86efac';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, boxX + boxW / 2, tagY + 0.5);
+    };
+
+    if (visible.length > 0) {
+      drawExtremePriceTag(maxHighIdx, visible[maxHighIdx].high, true);
+      drawExtremePriceTag(minLowIdx, visible[minLowIdx].low, false);
+      ctx.textBaseline = 'alphabetic';
+    }
+
     // X 軸 Day X 刻度標記
     const labelCount = Math.min(visible.length, Math.max(2, Math.floor(plotWidth / 110)));
     ctx.fillStyle = '#6e7681';
@@ -622,7 +705,16 @@ export class ChartRenderer {
       ctx.setLineDash([]);
 
       const volText = this.formatVolLabel(candle.volume, volUnit);
-      const hudText = `${activeTimeLabel}  開:${candle.open.toFixed(2)}  高:${candle.high.toFixed(2)}  低:${candle.low.toFixed(2)}  收:${candle.close.toFixed(2)}  量:${volText}`;
+      const activeMark = showTradeMarks && tradeMarks ? tradeMarks[candle.timestamp] : undefined;
+      const markSuffix =
+        activeMark === 'B'
+          ? '  [買:B]'
+          : activeMark === 'S'
+            ? '  [賣:S]'
+            : activeMark === 'T'
+              ? '  [雙向:T]'
+              : '';
+      const hudText = `${activeTimeLabel}  開:${candle.open.toFixed(2)}  高:${candle.high.toFixed(2)}  低:${candle.low.toFixed(2)}  收:${candle.close.toFixed(2)}  量:${volText}${markSuffix}`;
       ctx.font = 'bold 12px monospace';
       const boxW = ctx.measureText(hudText).width + 16;
       const boxH = 22;

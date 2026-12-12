@@ -201,6 +201,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
   >();
   private flowHistoryByDay = new Map<number, Record<string, Record<ParticipantGroup, DailyFlowStat>>>();
   private brokerFlowHistoryByDay = new Map<number, Record<string, Record<string, DailyBrokerBucket>>>();
+  private playerTradeMarks = new Map<string, Record<number, 'B' | 'S' | 'T'>>();
   private newsFeed: NewsFeedItem[] = [];
   private newsSeq = 0;
   private flashRolledDay = 0;
@@ -1153,7 +1154,62 @@ export class LocalMarketAdapter implements IMarketAdapter {
     }
   }
 
+  private recordPlayerTradeMark(symbol: string, side: 'BUY' | 'SELL'): void {
+    const clock = this.getCurrentMarketClock();
+    const safeDay = Math.max(0, clock.dayIndex);
+    const clampedMin = Math.max(0, Math.min(CandleAggregator.TRADING_MINUTES_PER_DAY, Math.floor(clock.intradayMinute)));
+    const totalMarketMin = safeDay * CandleAggregator.TRADING_MINUTES_PER_DAY + clampedMin;
+    let rec = this.playerTradeMarks.get(symbol);
+    if (!rec) {
+      rec = {};
+      this.playerTradeMarks.set(symbol, rec);
+    }
+    const nextMark: 'B' | 'S' = side === 'BUY' ? 'B' : 'S';
+    const prev = rec[totalMarketMin];
+    if (!prev) {
+      rec[totalMarketMin] = nextMark;
+    } else if (prev !== nextMark) {
+      rec[totalMarketMin] = 'T';
+    }
+  }
+
+  /** 依指定 K 線週期彙總玩家買賣點標記（B=買進、S=賣出、T=同根既有買又有賣） */
+  getPlayerTradeMarkers(symbol: string, timeframe: CandleTimeframe): Record<number, 'B' | 'S' | 'T'> {
+    const out: Record<number, 'B' | 'S' | 'T'> = {};
+    const rec = this.playerTradeMarks.get(symbol);
+    if (!rec) return out;
+
+    const minsPerDay = CandleAggregator.TRADING_MINUTES_PER_DAY;
+    for (const [rawMin, mark] of Object.entries(rec)) {
+      const totalMin = Number(rawMin);
+      if (!Number.isFinite(totalMin)) continue;
+      let bucket = totalMin;
+      if (timeframe === '5m') {
+        bucket = Math.floor(totalMin / 5);
+      } else if (timeframe === '1D') {
+        bucket = Math.floor(totalMin / minsPerDay);
+      } else if (timeframe === '1W') {
+        bucket = Math.floor(Math.floor(totalMin / minsPerDay) / CandleAggregator.DAYS_PER_WEEK);
+      } else if (timeframe === '1M') {
+        bucket = Math.floor(Math.floor(totalMin / minsPerDay) / CandleAggregator.DAYS_PER_MONTH);
+      }
+      const prev = out[bucket];
+      if (!prev) {
+        out[bucket] = mark;
+      } else if (prev !== mark) {
+        out[bucket] = 'T';
+      }
+    }
+    return out;
+  }
+
   private recordDailyFlow(trade: Trade): void {
+    if (trade.buyerAccountId === this.defaultPlayerId) {
+      this.recordPlayerTradeMark(trade.symbol, 'BUY');
+    }
+    if (trade.sellerAccountId === this.defaultPlayerId) {
+      this.recordPlayerTradeMark(trade.symbol, 'SELL');
+    }
     const buyerGroup = this.resolveParticipantGroup(trade.buyerAccountId);
     const sellerGroup = this.resolveParticipantGroup(trade.sellerAccountId);
     const unitScale = this.isFuturesSymbol(trade.symbol) ? FUTURES_MULTIPLIER : 1000;
@@ -3308,6 +3364,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     flowHistoryByDay?: Record<number, Record<string, Record<ParticipantGroup, DailyFlowStat>>>;
     botBrokers?: Record<string, string>;
     brokerFlowHistoryByDay?: Record<number, Record<string, Record<string, DailyBrokerBucket>>>;
+    playerTradeMarks?: Record<string, Record<number, 'B' | 'S' | 'T'>>;
     newsFeed?: NewsFeedItem[];
     newsSchedule?: {
       flashRolledDay: number;
@@ -3437,6 +3494,11 @@ export class LocalMarketAdapter implements IMarketAdapter {
       botBrokersObj[botId] = brokerId;
     }
 
+    const playerTradeMarksObj: Record<string, Record<number, 'B' | 'S' | 'T'>> = {};
+    for (const [sym, rec] of this.playerTradeMarks.entries()) {
+      playerTradeMarksObj[sym] = { ...rec };
+    }
+
     return {
       totalRealSec: this.totalRealSec,
       fearIndex: this.fearIndex,
@@ -3474,6 +3536,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
       flowHistoryByDay: historyObj,
       botBrokers: botBrokersObj,
       brokerFlowHistoryByDay: brokerHistoryObj,
+      playerTradeMarks: playerTradeMarksObj,
       newsFeed: structuredClone(this.newsFeed),
       newsSchedule: {
         flashRolledDay: this.flashRolledDay,
@@ -3536,6 +3599,7 @@ export class LocalMarketAdapter implements IMarketAdapter {
     flowHistoryByDay?: Record<number, Record<string, Record<ParticipantGroup, DailyFlowStat>>>;
     botBrokers?: Record<string, string>;
     brokerFlowHistoryByDay?: Record<number, Record<string, Record<string, DailyBrokerBucket>>>;
+    playerTradeMarks?: Record<string, Record<number, 'B' | 'S' | 'T'>>;
     newsFeed?: NewsFeedItem[];
     newsSchedule?: {
       flashRolledDay: number;
@@ -3759,6 +3823,15 @@ export class LocalMarketAdapter implements IMarketAdapter {
       for (const [botId, brokerId] of Object.entries(data.botBrokers)) {
         if (typeof brokerId === 'string' && BROKER_BRANCHES.some((b) => b.id === brokerId)) {
           this.botBrokerMap.set(botId, brokerId);
+        }
+      }
+    }
+
+    this.playerTradeMarks.clear();
+    if (data.playerTradeMarks) {
+      for (const [sym, rec] of Object.entries(data.playerTradeMarks)) {
+        if (rec && typeof rec === 'object') {
+          this.playerTradeMarks.set(sym, { ...rec });
         }
       }
     }

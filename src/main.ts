@@ -549,6 +549,7 @@ function boot() {
     showMa20: true,
     showMa60: true,
     showMa120: true,
+    showTradeMarks: true,
   };
 
   const startModal = document.getElementById('start-modal') as HTMLDivElement;
@@ -589,6 +590,22 @@ function boot() {
   type OverviewSortKey = 'symbol' | 'name' | 'price' | 'pct' | 'vol' | 'pct3d' | 'pct10d';
   let overviewSortKey: OverviewSortKey = 'symbol';
   let overviewSortDir: 'asc' | 'desc' = 'asc';
+
+  const holdingsModal = document.getElementById('holdings-modal') as HTMLDivElement;
+  const holdingsTbodyEl = document.getElementById('holdings-tbody') as HTMLTableSectionElement;
+  const holdingsWrapEl = document.getElementById('holdings-table-wrap') as HTMLDivElement;
+  const holdingsTheadRow = document.getElementById('holdings-thead-row') as HTMLTableRowElement;
+  const holdingsTotalCostEl = document.getElementById('holdings-total-cost') as HTMLDivElement;
+  const holdingsCountSubEl = document.getElementById('holdings-count-sub') as HTMLDivElement;
+  const holdingsTotalValueEl = document.getElementById('holdings-total-value') as HTMLDivElement;
+  const holdingsNetExposureSubEl = document.getElementById('holdings-net-exposure-sub') as HTMLDivElement;
+  const holdingsTotalPnlEl = document.getElementById('holdings-total-pnl') as HTMLDivElement;
+  const holdingsTotalPnlPctEl = document.getElementById('holdings-total-pnl-pct') as HTMLDivElement;
+  const holdingsRealizedPnlEl = document.getElementById('holdings-realized-pnl') as HTMLDivElement;
+  const holdingsAvailCashEl = document.getElementById('holdings-avail-cash') as HTMLDivElement;
+  type HoldingsSortKey = 'symbol' | 'name' | 'qty' | 'avgPrice' | 'lastPrice' | 'cost' | 'marketValue' | 'unrealizedPnl' | 'pnlPct';
+  let holdingsSortKey: HoldingsSortKey = 'unrealizedPnl';
+  let holdingsSortDir: 'asc' | 'desc' = 'desc';
 
   const symbolSelect = document.getElementById('symbol-select') as HTMLSelectElement;
   const leverageSelect = document.getElementById('leverage-select') as HTMLSelectElement;
@@ -1947,6 +1964,151 @@ function boot() {
     }
   };
 
+  function renderHoldingsModal() {
+    if (!gameStarted) return;
+    const acc = market.getAccountState();
+    const symbolMap = new Map(market.getRegisteredSymbols().map((s) => [s.symbol, s]));
+    const savedScrollTop = holdingsWrapEl.scrollTop;
+
+    const fmtSignedDollar = (val: number): string => {
+      const rounded = Math.round(val);
+      const sign = rounded > 0 ? '+' : rounded < 0 ? '-' : '';
+      return `${sign}$${Math.abs(rounded).toLocaleString()}`;
+    };
+    const fmtDollar = (val: number): string => `$${Math.round(val).toLocaleString()}`;
+
+    const rows = Object.entries(acc.positions)
+      .filter(([, pos]) => pos.quantity !== 0)
+      .map(([symbol, pos]) => {
+        const meta = symbolMap.get(symbol);
+        const isFutures = Boolean(meta?.isFutures);
+        const mult = isFutures ? FUTURES_MULTIPLIER : 1000;
+        const absQty = Math.abs(pos.quantity);
+        const lastPrice = market.getOrderBook(symbol).lastPrice || pos.averageEntryPrice;
+        const cost = pos.averageEntryPrice * absQty * mult;
+        const marketValue = lastPrice * absQty * mult;
+        const unrealizedPnl = pos.unrealizedPnl;
+        const pnlPct = cost > 0 ? (unrealizedPnl / cost) * 100 : 0;
+        return {
+          symbol,
+          name: meta?.name ?? symbol,
+          isFutures,
+          qty: pos.quantity,
+          absQty,
+          avgPrice: pos.averageEntryPrice,
+          lastPrice,
+          cost,
+          marketValue,
+          unrealizedPnl,
+          pnlPct,
+        };
+      });
+
+    const totalCost = rows.reduce((sum, r) => sum + r.cost, 0);
+    const totalValue = rows.reduce((sum, r) => sum + r.marketValue, 0);
+    const totalUnrealized = rows.reduce((sum, r) => sum + r.unrealizedPnl, 0);
+    const totalPnlPct = totalCost > 0 ? (totalUnrealized / totalCost) * 100 : 0;
+    const longCount = rows.filter((r) => r.qty > 0).length;
+    const shortCount = rows.filter((r) => r.qty < 0).length;
+
+    holdingsTotalCostEl.textContent = fmtDollar(totalCost);
+    holdingsCountSubEl.textContent = `${rows.length} 檔庫存（多 ${longCount} / 空 ${shortCount}）`;
+    holdingsTotalValueEl.textContent = fmtDollar(totalValue);
+    holdingsNetExposureSubEl.textContent = `總淨值 ${fmtDollar(acc.equity)}`;
+
+    const pnlCls = totalUnrealized > 0.5 ? 'c-up' : totalUnrealized < -0.5 ? 'c-down' : 'c-flat';
+    holdingsTotalPnlEl.className = `perf-card-val ${pnlCls}`;
+    holdingsTotalPnlEl.textContent = fmtSignedDollar(totalUnrealized);
+    holdingsTotalPnlPctEl.className = `perf-card-sub ${pnlCls}`;
+    holdingsTotalPnlPctEl.textContent = `${totalPnlPct > 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
+
+    const realCls = acc.realizedPnl > 0.5 ? 'c-up' : acc.realizedPnl < -0.5 ? 'c-down' : 'c-flat';
+    holdingsRealizedPnlEl.className = `perf-card-val ${realCls}`;
+    holdingsRealizedPnlEl.textContent = fmtSignedDollar(acc.realizedPnl);
+    holdingsAvailCashEl.textContent = `可用: ${fmtDollar(acc.freeCash)}`;
+
+    const dirMul = holdingsSortDir === 'asc' ? 1 : -1;
+    rows.sort((a, b) => {
+      if (holdingsSortKey === 'symbol') return a.symbol.localeCompare(b.symbol) * dirMul;
+      if (holdingsSortKey === 'name') return a.name.localeCompare(b.name, 'zh-Hant') * dirMul;
+      return (a[holdingsSortKey] - b[holdingsSortKey]) * dirMul;
+    });
+
+    if (rows.length === 0) {
+      holdingsTbodyEl.innerHTML =
+        '<tr><td colspan="9" style="text-align:center;color:#7c88a6;padding:24px;">目前空手無庫存部位</td></tr>';
+    } else {
+      holdingsTbodyEl.innerHTML = rows
+        .map((r) => {
+          const unit = r.isFutures ? '口' : '張';
+          const dirTag =
+            r.qty > 0
+              ? '<span class="c-up" style="font-size:11px;margin-left:4px;">多</span>'
+              : '<span class="c-down" style="font-size:11px;margin-left:4px;">空</span>';
+          const rowCls = r.unrealizedPnl > 0.5 ? 'c-up' : r.unrealizedPnl < -0.5 ? 'c-down' : 'c-flat';
+          const pctSign = r.pnlPct > 0 ? '+' : '';
+          return `<tr class="clickable-overview-row" data-switch-symbol="${r.symbol}">
+            <td>${r.symbol}</td>
+            <td>${r.name}${dirTag}</td>
+            <td>${r.absQty.toLocaleString()} ${unit}</td>
+            <td>${r.avgPrice.toFixed(2)}</td>
+            <td>${r.lastPrice.toFixed(2)}</td>
+            <td>${fmtDollar(r.cost)}</td>
+            <td>${fmtDollar(r.marketValue)}</td>
+            <td class="${rowCls}" style="font-weight:bold;">${fmtSignedDollar(r.unrealizedPnl)}</td>
+            <td class="${rowCls}" style="font-weight:bold;">${pctSign}${r.pnlPct.toFixed(2)}%</td>
+          </tr>`;
+        })
+        .join('');
+    }
+    holdingsWrapEl.scrollTop = savedScrollTop;
+  }
+
+  holdingsTheadRow.onclick = (e) => {
+    const th = (e.target as HTMLElement).closest('th[data-sort-key]') as HTMLElement | null;
+    if (!th) return;
+    const key = th.dataset.sortKey as HoldingsSortKey;
+    if (holdingsSortKey === key) {
+      holdingsSortDir = holdingsSortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      holdingsSortKey = key;
+      holdingsSortDir = key === 'symbol' || key === 'name' ? 'asc' : 'desc';
+    }
+    holdingsTheadRow.querySelectorAll('th[data-sort-key]').forEach((el) => {
+      const ind = el.querySelector('.sort-ind');
+      if (ind) {
+        ind.textContent = (el as HTMLElement).dataset.sortKey === holdingsSortKey
+          ? holdingsSortDir === 'asc' ? '▲' : '▼'
+          : '';
+      }
+    });
+    renderHoldingsModal();
+  };
+
+  document.getElementById('btn-open-holdings')!.onclick = () => {
+    if (!gameStarted) return;
+    renderHoldingsModal();
+    holdingsModal.style.display = 'flex';
+  };
+  document.getElementById('btn-holdings-close')!.onclick = () => {
+    holdingsModal.style.display = 'none';
+  };
+  holdingsModal.onclick = (e) => {
+    if (e.target === holdingsModal) {
+      holdingsModal.style.display = 'none';
+    }
+  };
+  holdingsTbodyEl.onmousedown = (e) => {
+    if (!gameStarted) return;
+    const row = (e.target as HTMLElement).closest('tr[data-switch-symbol]');
+    const sym = row?.getAttribute('data-switch-symbol');
+    if (sym) {
+      holdingsModal.style.display = 'none';
+      symbolSelect.value = sym;
+      symbolSelect.onchange?.(new Event('change'));
+    }
+  };
+
   function handleStepEvents(events: SimulationStepEvent[]) {
     if (events.length === 0) return;
 
@@ -2063,6 +2225,9 @@ function boot() {
     }
     if (overviewModal.style.display === 'flex') {
       renderOverviewModal();
+    }
+    if (holdingsModal.style.display === 'flex') {
+      renderHoldingsModal();
     }
 
     const latestNews = market.getNewsFeed(1)[0];
@@ -2445,7 +2610,13 @@ function boot() {
           volUnit,
           chartVisibleCount,
           chartPanOffset,
-          { timeframe: currentViewMode, ...maVisibility }
+          {
+            timeframe: currentViewMode,
+            ...maVisibility,
+            tradeMarks: maVisibility.showTradeMarks
+              ? market.getPlayerTradeMarkers(currentSymbol, currentViewMode)
+              : undefined,
+          }
         );
       }
     };
