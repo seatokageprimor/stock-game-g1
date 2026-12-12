@@ -547,6 +547,7 @@ export class MarketMakerBot {
 
     if (session === 'TRADING') {
       await this.rebalanceDealerEtfHedge();
+      await this.rebalanceHedgeFundFuturesHedge(bots);
       for (const bot of bots) {
         if (bot.strategy === 'INDEX_PAIR_ARB') {
           await executeIndexPairArbStrategy(this.strategyCtx, bot);
@@ -604,6 +605,57 @@ export class MarketMakerBot {
       } catch (err) {
         this.recordRejectError(FUTURES_SYMBOL, DEALER_ACCOUNT_ID, err);
         break;
+      }
+    }
+  }
+
+  /** 外資對沖基金動態台指期避險：平時對沖 60% 現貨 Beta 曝險，恐慌／海嘯期間拉高至 75%～85% */
+  private async rebalanceHedgeFundFuturesHedge(bots: BotProfile[]): Promise<void> {
+    const futOb = this.market.getOrderBook(FUTURES_SYMBOL);
+    if (futOb.lastPrice <= 0) return;
+
+    const fearIndex = this.market.getMarketSentiment().fearIndex;
+    const hedgeRatio = fearIndex >= 78 ? 0.85 : fearIndex >= 68 ? 0.75 : 0.6;
+    const hfBots = bots.filter((b) => b.group === 'FOREIGN' && b.strategy === 'MOMENTUM_WHALE');
+
+    for (const bot of hfBots) {
+      const state = this.market.getAccountState(bot.id);
+      let netBetaExposure = 0;
+      for (const [sym, pos] of Object.entries(state.positions)) {
+        if (pos.quantity === 0 || this.market.isFuturesSymbol(sym) || this.market.isEtfSymbol(sym)) continue;
+        const ob = this.market.getOrderBook(sym);
+        if (ob.lastPrice <= 0) continue;
+        const beta = Math.max(0.6, Math.min(1.6, this.market.getSymbolBeta(sym)));
+        netBetaExposure += pos.quantity * 1000 * ob.lastPrice * beta;
+      }
+
+      const rawTarget = -Math.round((netBetaExposure * hedgeRatio) / (futOb.lastPrice * FUTURES_MULTIPLIER));
+      const target = Math.max(-25_000, Math.min(25_000, rawTarget));
+      const futPos = state.positions[FUTURES_SYMBOL];
+      const current = futPos?.quantity ?? 0;
+      const delta = target - current;
+      const deadband = Math.max(5, Math.round(Math.abs(target) * 0.04));
+      if (Math.abs(delta) < deadband) continue;
+
+      if (futPos?.initialMargin && futPos.initialMargin > 0) {
+        const remainingMargin = futPos.initialMargin + futPos.unrealizedPnl;
+        if (remainingMargin < futPos.initialMargin * 0.6) continue;
+      }
+
+      const side: 'BUY' | 'SELL' = delta > 0 ? 'BUY' : 'SELL';
+      const orderQty = Math.min(499, Math.abs(delta));
+      if (orderQty <= 0) continue;
+      try {
+        await this.market.placeOrder({
+          accountId: bot.id,
+          symbol: FUTURES_SYMBOL,
+          side,
+          type: 'MARKET',
+          quantity: orderQty,
+          traderTier: bot.traderTier,
+        });
+      } catch (err) {
+        this.recordRejectError(FUTURES_SYMBOL, bot.id, err);
       }
     }
   }

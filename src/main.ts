@@ -1898,9 +1898,18 @@ function boot() {
           const clock = market.getGameClock();
 
           if (playerForced.length > 0) {
-            const closedSyms = Array.from(new Set(playerForced.map((o) => o.symbol))).join(', ');
+            const uniqueSyms = Array.from(new Set(playerForced.map((o) => o.symbol)));
+            const closedSyms = uniqueSyms.join(', ');
+            const hasFutures = uniqueSyms.some((sym) => market.isFuturesSymbol(sym));
+            const hasSpotOrEtf = uniqueSyms.some((sym) => !market.isFuturesSymbol(sym));
+            const reasonText =
+              hasFutures && !hasSpotOrEtf
+                ? '保證金跌破維持門檻（期貨剩餘 < 30%）'
+                : !hasFutures && hasSpotOrEtf
+                  ? '整戶維持率跌破門檻（維持率 < 5%）'
+                  : '整戶維持率／期貨保證金跌破門檻';
             collectedEvents.push({
-              text: `⚠️ 保證金跌破維持門檻（期貨剩餘 < 30%），已觸發 ${closedSyms} 斷頭強制平倉！`,
+              text: `⚠️ ${reasonText}，已觸發 ${closedSyms} 斷頭強制平倉！`,
               session: clock.session,
               tradingDay: clock.tradingDay,
             });
