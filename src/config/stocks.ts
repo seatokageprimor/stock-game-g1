@@ -401,8 +401,8 @@ export const DEFAULT_STOCKS: StockConfig[] = [
   // 且不計入市值加權指數（避免 ETF 市值重複計入大盤）。
   // 股本張數刻意做小，只是讓流動性深度與庫存上限有依據。
   {
-    symbol: 'TW50',
-    name: '寶島大盤五十 ETF',
+    symbol: 'MK01',
+    name: '綜合指數 ETF',
     sector: 'FINANCE',
     refPrice: 100,
     totalCapitalLots: 40_000,
@@ -423,8 +423,8 @@ export const DEFAULT_STOCKS: StockConfig[] = [
     etfBenchmarkSymbol: INDEX_SYMBOL,
   },
   {
-    symbol: 'TW3L',
-    name: '寶島大盤正三倍 ETF',
+    symbol: 'MK03',
+    name: '綜合指數正三',
     sector: 'FINANCE',
     refPrice: 50,
     totalCapitalLots: 30_000,

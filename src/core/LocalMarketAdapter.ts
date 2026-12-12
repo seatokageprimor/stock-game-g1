@@ -170,7 +170,7 @@ function clampVal(v: number, min: number, max: number): number {
 
 export class LocalMarketAdapter implements IMarketAdapter {
   private static readonly MAX_INITIAL_FLOAT_RATIO = 0.85;
-  private static readonly MAX_FLOW_HISTORY_DAYS = 60;
+  private static readonly MAX_FLOW_HISTORY_DAYS = 30;
   static readonly SHORT_LENDER_ACCOUNT_ID = 'prop_dealer_1';
   static readonly ETF_TICK_SIZE = 0.1;
   static readonly DAILY_SHORT_BORROW_RATE = 0.0001;

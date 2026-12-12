@@ -28,18 +28,18 @@ describe('大盤 ETF 與開局價隨機化', () => {
     }
 
     // 兩檔 ETF 不抽開局價，固定從 100／50 上市
-    expect(market.getRefPrice('TW50')).toBe(100);
-    expect(market.getRefPrice('TW3L')).toBe(50);
-    expect(market.getEtfInfo('TW50')).toMatchObject({ leverage: 1, benchmarkSymbol: INDEX_SYMBOL });
-    expect(market.getEtfInfo('TW3L')?.leverage).toBe(3);
+    expect(market.getRefPrice('MK01')).toBe(100);
+    expect(market.getRefPrice('MK03')).toBe(50);
+    expect(market.getEtfInfo('MK01')).toMatchObject({ leverage: 1, benchmarkSymbol: INDEX_SYMBOL });
+    expect(market.getEtfInfo('MK03')?.leverage).toBe(3);
   });
 
   it('正三倍 ETF 漲跌停是 ±30%，原型 ETF 維持 ±10%', () => {
     const market = new LocalMarketAdapter(1_000_000, undefined, undefined, 20261209);
-    const lev3 = market.getOrderBook('TW3L');
+    const lev3 = market.getOrderBook('MK03');
     expect(lev3.limitUp).toBe(65);
     expect(lev3.limitDown).toBe(35);
-    const lev1 = market.getOrderBook('TW50');
+    const lev1 = market.getOrderBook('MK01');
     expect(lev1.limitUp).toBe(110);
     expect(lev1.limitDown).toBe(90);
     expect(TickSystem.calcLimitUp(50, false, 0.3)).toBe(65);
@@ -50,17 +50,17 @@ describe('大盤 ETF 與開局價隨機化', () => {
 
   it('ETF 跳動固定 0.1，不跟台股市價級距跑', async () => {
     const market = new LocalMarketAdapter(1_000_000, undefined, undefined, 20261209);
-    // TW50 開盤 100 元：台股級距在 100~500 是 0.5，ETF 要強制 0.1
+    // MK01 開盤 100 元：台股級距在 100~500 是 0.5，ETF 要強制 0.1
     expect(TickSystem.getTickSize(100)).toBe(0.5);
-    expect(market.getPriceTickSize('TW50')).toBe(0.1);
-    expect(market.getOrderBook('TW50').tickSize).toBe(0.1);
-    expect(market.getPriceTickSize('TW3L')).toBe(0.1);
+    expect(market.getPriceTickSize('MK01')).toBe(0.1);
+    expect(market.getOrderBook('MK01').tickSize).toBe(0.1);
+    expect(market.getPriceTickSize('MK03')).toBe(0.1);
 
     market.skipCurrentPhase();
     const player = market.getDefaultPlayerId();
     const placed = await market.placeOrder({
       accountId: player,
-      symbol: 'TW50',
+      symbol: 'MK01',
       side: 'BUY',
       type: 'LIMIT',
       price: 100.1,
@@ -72,7 +72,7 @@ describe('大盤 ETF 與開局價隨機化', () => {
     try {
       await market.placeOrder({
         accountId: player,
-        symbol: 'TW50',
+        symbol: 'MK01',
         side: 'BUY',
         type: 'LIMIT',
         price: 100.05,
@@ -97,7 +97,7 @@ describe('大盤 ETF 與開局價隨機化', () => {
     expect(market.getOrderBook(INDEX_SYMBOL).simulatedPrice).toBe(simIdx);
     expect(market.getIndexQuote(INDEX_SYMBOL, true).lastPoints).toBe(simIdx);
 
-    for (const symbol of ['TW50', 'TW3L']) {
+    for (const symbol of ['MK01', 'MK03']) {
       const ob = market.getOrderBook(symbol);
       // 有交叉定價單，模擬價就是模擬指數算出的錨點
       expect(ob.simulatedPrice).toBe(market.getEtfAnchorPrice(symbol));
@@ -119,7 +119,7 @@ describe('大盤 ETF 與開局價隨機化', () => {
 
     const idx = market.getIndexQuote(INDEX_SYMBOL);
     const indexChangePct = (idx.lastPoints - idx.refPoints) / idx.refPoints;
-    for (const symbol of ['TW50', 'TW3L']) {
+    for (const symbol of ['MK01', 'MK03']) {
       const info = market.getEtfInfo(symbol)!;
       const ob = market.getOrderBook(symbol);
       const raw = market.getRefPrice(symbol) * (1 + indexChangePct * info.leverage);
@@ -149,7 +149,7 @@ describe('大盤 ETF 與開局價隨機化', () => {
 
   it('ETF 交易白名單：外資、投信、主力、CTA 買賣都被擋，玩家、散戶、自營商可買', async () => {
     const market = new LocalMarketAdapter(5_000_000, undefined, undefined, 123);
-    const price = market.getRefPrice('TW50');
+    const price = market.getRefPrice('MK01');
 
     for (const accountId of [
       'foreign_value_1',
@@ -162,7 +162,7 @@ describe('大盤 ETF 與開局價隨機化', () => {
         try {
           await market.placeOrder({
             accountId,
-            symbol: 'TW50',
+            symbol: 'MK01',
             side,
             type: 'LIMIT',
             price,
@@ -181,7 +181,7 @@ describe('大盤 ETF 與開局價隨機化', () => {
       await expect(
         market.placeOrder({
           accountId,
-          symbol: 'TW50',
+          symbol: 'MK01',
           side: 'BUY',
           type: 'LIMIT',
           price,
@@ -218,16 +218,17 @@ describe('大盤 ETF 與開局價隨機化', () => {
     expect(restoredLegacy.getSimulatedIndexPoints()).toBe(INDEX_BASE_POINTS);
   });
 
-  it('舊存檔的 ETF 舊代號 0050／00631L 讀檔會換成 TW50／TW3L', () => {
+  it('舊存檔的 ETF 舊代號 0050／00631L／TW50／TW3L 讀檔會換成 MK01／MK03', () => {
     const market = new LocalMarketAdapter(1_000_000, undefined, undefined, 321);
     const snap = market.exportSnapshotData();
     const legacy = JSON.parse(
-      JSON.stringify(snap).split('"TW50"').join('"0050"').split('"TW3L"').join('"00631L"')
+      JSON.stringify(snap).split('"MK01"').join('"0050"').split('"MK03"').join('"TW3L"')
     ) as typeof snap;
     const migrated = SaveManager.migrate({ version: 8, snapshot: legacy });
     expect(migrated).not.toBeNull();
-    expect(migrated!.snapshot.symbols['TW50']).toBeTruthy();
-    expect(migrated!.snapshot.symbols['TW3L']).toBeTruthy();
+    expect(migrated!.snapshot.symbols['MK01']).toBeTruthy();
+    expect(migrated!.snapshot.symbols['MK03']).toBeTruthy();
     expect(migrated!.snapshot.symbols['0050']).toBeUndefined();
+    expect(migrated!.snapshot.symbols['TW3L']).toBeUndefined();
   });
 });

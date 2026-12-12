@@ -18,11 +18,25 @@ export class SaveManager {
   static readonly CURRENT_VERSION = 8;
   /** 舊存檔的 ETF 代號與已改組機構 ID → 現在代號（讀檔時整份換掉，舊倉位不會掉）。 */
   private static readonly LEGACY_SYMBOL_ALIASES: Record<string, string> = {
-    '0050': 'TW50',
-    '00631L': 'TW3L',
+    '0050': 'MK01',
+    'TW50': 'MK01',
+    '00631L': 'MK03',
+    'TW3L': 'MK03',
     'passive_etf_giant': 'foreign_tech_fear_1',
   };
   private static memoryFallback: string | null = null;
+
+  private static trimHistoryMap<T>(src: Record<number, T> | undefined, keepDays: number): Record<number, T> {
+    if (!src) return {};
+    const days = Object.keys(src)
+      .map(Number)
+      .filter((n) => Number.isFinite(n) && n > 0)
+      .sort((a, b) => b - a)
+      .slice(0, keepDays);
+    const out: Record<number, T> = {};
+    for (const d of days) out[d] = src[d];
+    return out;
+  }
 
   static save(market: LocalMarketAdapter, ecoState?: EcosystemSnapshotState): void {
     const snapshot = market.exportSnapshotData(ecoState);
@@ -40,7 +54,41 @@ export class SaveManager {
     try {
       localStorage.setItem(this.STORAGE_KEY, serialized);
     } catch {
-      // file:// 本地雙擊開啟若被瀏覽器限制 localStorage，自動降級為記憶體暫存不中斷遊戲
+      // 若觸發瀏覽器 5MB 容量上限（QuotaExceededError），先清舊版存檔並分級裁剪非核心歷史重試，避免靜默失敗造成進度回溯
+      try {
+        for (const legacyKey of this.LEGACY_KEYS) {
+          localStorage.removeItem(legacyKey);
+        }
+        localStorage.setItem(this.STORAGE_KEY, serialized);
+        return;
+      } catch {
+        // 繼續降級裁剪
+      }
+      try {
+        const compactSnap: SnapshotPayload = {
+          ...snapshot,
+          flowHistoryByDay: this.trimHistoryMap(snapshot.flowHistoryByDay, 7),
+          brokerFlowHistoryByDay: this.trimHistoryMap(snapshot.brokerFlowHistoryByDay, 7),
+          newsFeed: Array.isArray(snapshot.newsFeed) ? snapshot.newsFeed.slice(0, 20) : [],
+        };
+        const compactStr = JSON.stringify({ version: this.CURRENT_VERSION, snapshot: compactSnap });
+        localStorage.setItem(this.STORAGE_KEY, compactStr);
+        this.memoryFallback = compactStr;
+      } catch {
+        try {
+          const minimalSnap: SnapshotPayload = {
+            ...snapshot,
+            flowHistoryByDay: {},
+            brokerFlowHistoryByDay: {},
+            newsFeed: Array.isArray(snapshot.newsFeed) ? snapshot.newsFeed.slice(0, 10) : [],
+          };
+          const minimalStr = JSON.stringify({ version: this.CURRENT_VERSION, snapshot: minimalSnap });
+          localStorage.setItem(this.STORAGE_KEY, minimalStr);
+          this.memoryFallback = minimalStr;
+        } catch {
+          // file:// 本地雙擊開啟若被瀏覽器完全禁用 localStorage，降級為記憶體暫存
+        }
+      }
     }
   }
 

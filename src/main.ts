@@ -1424,21 +1424,21 @@ function boot() {
     const etfs = instruments.filter((i) => i.isEtf);
 
     const futuresOpt = futures
-      ? `<optgroup label="指數期貨（一點100元 / 保證金10%）"><option value="${futures.symbol}">${futures.name}</option></optgroup>`
+      ? `<optgroup label="指數期貨（一點100元 / 保證金10%）"><option value="${futures.symbol}">${futures.symbol} ${futures.name}</option></optgroup>`
       : '';
 
     const marketOpt = taiex
-      ? `<optgroup label="大盤指數"><option value="${taiex.symbol}">${taiex.name}</option></optgroup>`
+      ? `<optgroup label="大盤指數"><option value="${taiex.symbol}">${taiex.symbol} ${taiex.name}</option></optgroup>`
       : '';
 
     const sectorOpts = `<optgroup label="六大板塊指數">${sectorIndices
-      .map((s) => `<option value="${s.symbol}">${s.name}</option>`)
+      .map((s) => `<option value="${s.symbol}">${s.symbol} ${s.name}</option>`)
       .join('')}</optgroup>`;
 
     const stockOpts = `<optgroup label="個股標的">${stocks
       .map((s) => {
         const tag = s.sector ? `[${SECTOR_SHORT_NAME[s.sector]}] ` : '';
-        return `<option value="${s.symbol}">${tag}${s.name}</option>`;
+        return `<option value="${s.symbol}">${s.symbol} ${tag}${s.name}</option>`;
       })
       .join('')}</optgroup>`;
 
@@ -1447,7 +1447,7 @@ function boot() {
         ? `<optgroup label="大盤 ETF（原型／槓桿）">${etfs
             .map((s) => {
               const lev = s.etfLeverage === 3 ? '正3倍' : '原型';
-              return `<option value="${s.symbol}">[ETF·${lev}] ${s.name}</option>`;
+              return `<option value="${s.symbol}">${s.symbol} [ETF·${lev}] ${s.name}</option>`;
             })
             .join('')}</optgroup>`
         : '';

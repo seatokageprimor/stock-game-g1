@@ -218,8 +218,8 @@ const TARGET_DAILY_TURNOVER_5X: Record<string, number> = {
   '1016': 0.0450,
   '1017': 0.0500,
   '1018': 0.0350,
-  'TW50': 0.1400,
-  'TW3L': 0.2000,
+  'MK01': 0.1400,
+  'MK03': 0.2000,
 };
 
 export function calcTickVolumeBudget(
